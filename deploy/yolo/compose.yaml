@@ -11,16 +11,16 @@ services:
     environment:
       - TZ=America/New_York
       - NVIDIA_VISIBLE_DEVICES=all
-      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics   # graphics: Vulkan for stable-diffusion.cpp
       - RADIO_NODE=yolo
       - RADIO_WORKER_CAPABILITIES=${RADIO_WORKER_CAPABILITIES:-align_lyrics,render_art,embed}
       - RADIO_WORKER_TOKEN=${RADIO_WORKER_TOKEN}
-      - RADIO_ART_ENGINE=diffusers
-      - RADIO_ART_SIZE=${RADIO_ART_SIZE:-512}
-      - RADIO_ART_STEPS=${RADIO_ART_STEPS:-1}
+      - RADIO_ART_ENGINE=${RADIO_ART_ENGINE:-sdcpp}
+      - RADIO_ART_SIZE=${RADIO_ART_SIZE:-768}
+      - RADIO_ART_STEPS=${RADIO_ART_STEPS:-4}
       - RADIO_ART_OFFLOAD=${RADIO_ART_OFFLOAD:-model}
       - RADIO_LRC_DEVICE=${RADIO_LRC_DEVICE:-cpu}
       - RADIO_LRC_THREADS=${RADIO_LRC_THREADS:-8}
       - RADIO_WARM=${RADIO_WARM:-1}
     volumes:
-      - /docker/radio-worker:/models   # HF + whisper model cache (~8 GB); must be writable by uid 1000
+      - /docker/radio-worker:/models   # HF + whisper cache and sdxl-turbo/sdxl_turbo_q8_0.gguf; writable by uid 1000

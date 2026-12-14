@@ -38,3 +38,4 @@ jobs:
       - name: Import smoke test (no GPU on the runner)
         run: |
           docker run --rm radio-worker:ci python -c "import diffusers, sentence_transformers, faster_whisper, radio_ml, radio_lrc, radio_worker as w; assert w.CAPS == {'align_lyrics', 'render_art', 'embed'}, w.CAPS; print('caps', sorted(w.CAPS))"
+          docker run --rm radio-worker:ci sh -c 'test -x /opt/sdcpp/sd-cli && cat /opt/sdcpp/RELEASE && sd-cli --help >/dev/null && echo sd-cli ok'
