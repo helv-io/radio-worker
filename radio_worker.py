@@ -347,7 +347,17 @@ def gpu_free_mib() -> int:
     return g["total"] - g["used"] if g else 0
 
 
-def render_art(prompt: str, seed: int, out: pathlib.Path, job: str | None = None) -> dict:
+def art_dim(size, default: int) -> int:
+    """A requested painting size, kept to a multiple of 64 between 256 and 1024; anything unusable means the default."""
+    try:
+        n = int(size or default)
+    except (TypeError, ValueError):
+        n = default
+    return max(256, min(1024, round(n / 64) * 64))
+
+
+def render_art(prompt: str, seed: int, out: pathlib.Path, job: str | None = None, size: int | None = None,
+               steps: int | None = None) -> dict:
     """Render one cover. Caller holds gpu_lock. Picks GPU or CPU; a GPU failure retries on the CPU.
 
     ACE stays resident between songs, which leaves too little VRAM for SDXL-Turbo (the cover would fall back to
@@ -358,9 +368,12 @@ def render_art(prompt: str, seed: int, out: pathlib.Path, job: str | None = None
     prompt = " ".join(str(prompt).split())[:1500]
     if not prompt or prompt.startswith("-"):
         raise ValueError("art prompt required")
+    asked_size = art_dim(size, ART_SIZE) if size else None     # None: the engine uses its own default
+    asked_steps = max(1, min(12, int(steps))) if steps else None
+    size, steps = asked_size or ART_SIZE, asked_steps or ART_STEPS
     if ART_ENGINE == "diffusers":
         state["phase"] = "painting"
-        res = ml().paint(prompt, int(seed), out)
+        res = ml().paint(prompt, int(seed), out, asked_size, asked_steps)
         log(f"art {out.name} on {res.get('backend')} in {res.get('seconds')}s")
         return {"file": f"/files/{out.name}", **res}
     backend = "cpu"
@@ -375,8 +388,8 @@ def render_art(prompt: str, seed: int, out: pathlib.Path, job: str | None = None
                 pass
         if gpu_free_mib() >= ART_GPU_MIB:
             backend = "gpu"
-    base = [SD_CLI, "-m", ART_MODEL, "-p", prompt, "--cfg-scale", "1", "--steps", str(ART_STEPS),
-            "--sampling-method", "euler_a", "-W", str(ART_SIZE), "-H", str(ART_SIZE), "-s", str(int(seed) & 0x7FFFFFFF),
+    base = [SD_CLI, "-m", ART_MODEL, "-p", prompt, "--cfg-scale", "1", "--steps", str(steps),
+            "--sampling-method", "euler_a", "-W", str(size), "-H", str(size), "-s", str(int(seed) & 0x7FFFFFFF),
             "-o", str(out)]
     for attempt in ([backend] if backend == "cpu" else ["gpu", "cpu"]):
         argv = base + (["--vae-tiling"] if attempt == "gpu" else ["--backend", "cpu", "-t", str(ART_CPU_THREADS)])
@@ -388,7 +401,7 @@ def render_art(prompt: str, seed: int, out: pathlib.Path, job: str | None = None
         if r.returncode == 0 and out.exists() and out.stat().st_size > 1000:
             log(f"art {out.name} on {attempt} in {took}s")
             return {"file": f"/files/{out.name}", "seconds": took, "backend": attempt, "seed": int(seed),
-                    "prompt": prompt, "size": ART_SIZE, "engine": "SDXL-Turbo q8_0 (stable-diffusion.cpp)"}
+                    "prompt": prompt, "size": size, "steps": steps, "engine": "SDXL-Turbo q8_0 (stable-diffusion.cpp)"}
         log(f"art on {attempt} failed ({r.returncode}):", (r.stderr or r.stdout)[-400:])
     raise RuntimeError("album art render failed")
 
@@ -406,7 +419,8 @@ def art(body: dict) -> dict:
         with lock:
             state["last_use"] = time.time()
             try:
-                return render_art(body.get("prompt") or "", int(body.get("seed") or 0), out)
+                return render_art(body.get("prompt") or "", int(body.get("seed") or 0), out,
+                                  size=body.get("size"), steps=body.get("steps"))
             finally:
                 state["last_use"] = time.time()
                 state["phase"] = "idle"
