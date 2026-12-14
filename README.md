@@ -102,7 +102,9 @@ systemctl --user enable --now radio-worker
 
 ### stable-diffusion.cpp art engine (RADIO_ART_ENGINE=sdcpp)
 
-Only needed on a native worker that provides render_art with the sdcpp engine. Setup (as helvio):
+The container image (docker/Dockerfile) ships the latest Vulkan build as /usr/local/bin/sd-cli and uses it by
+default; it only needs the GGUF in its model volume, i.e. /docker/radio-worker/sdxl-turbo/sdxl_turbo_q8_0.gguf on
+docker-host (made with the convert step below, or copied from GPU-host). A native worker needs this setup (as helvio):
 
 ```
 mkdir -p ~/.local/opt/sdcpp ~/models/sdxl-turbo
