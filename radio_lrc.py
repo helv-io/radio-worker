@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import argparse, datetime, difflib, json, os, re, shutil, subprocess, sys, tempfile, time, unicodedata
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 WHISPER_MODEL = os.environ.get("RADIO_LRC_MODEL", "small.en")
 MODEL_DIR = os.environ.get("RADIO_LRC_MODEL_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "models"))
 THREADS = int(os.environ.get("RADIO_LRC_THREADS", "12"))
@@ -70,7 +70,18 @@ def load_model():
     return _model
 
 
+def _load_audio(path: str):
+    """16 kHz mono float32 PCM through ffmpeg. faster-whisper's own decoder (PyAV) breaks on PyAV releases that
+    dropped av.open(metadata_errors=...), so the file is never handed to it."""
+    import numpy as np
+    pcm = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-f", "f32le", "-ac", "1",
+                          "-ar", "16000", "-"], check=True, capture_output=True).stdout
+    return np.frombuffer(pcm, np.float32).copy()
+
+
 def _decode(audio: str, prompt: str, cond: bool):
+    if isinstance(audio, (str, os.PathLike)):
+        audio = _load_audio(audio)
     segs, _ = _model.transcribe(audio, language="en", word_timestamps=True, vad_filter=False,
                                 initial_prompt=prompt[-800:] if (prompt and USE_PROMPT) else None, condition_on_previous_text=cond)
     return list(segs)   # segments are lazy: decode now so a CUDA library failure surfaces here
