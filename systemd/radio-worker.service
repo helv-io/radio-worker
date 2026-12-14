@@ -1,10 +1,13 @@
 [Unit]
-Description=radio.helv.io GPU worker (Qwen via radio-llm container + ACE Music on the RTX 5070 Ti)
+Description=radio.helv.io capability worker: compose (Qwen via radio-llm container) + render_audio (ACE Music) on the RTX 5070 Ti
 After=docker.service
 
 [Service]
 EnvironmentFile=%h/.config/radio-worker.env
 Environment=RADIO_NODE=gpu-host
+# Which stages this host runs. Art, lyric alignment and embeddings moved to the docker-host container worker;
+# add render_art,align_lyrics back here to run them on GPU-host again (no code change).
+Environment=RADIO_WORKER_CAPABILITIES=compose,render_audio
 Environment=RADIO_GPU_MODE=shared
 Environment=RADIO_ACE_PRECISION=int8
 Environment=RADIO_LLM_MODEL=qwen3.6-35b-a3b-uncensored

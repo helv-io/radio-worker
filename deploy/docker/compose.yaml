@@ -1,0 +1,26 @@
+# Komodo stack "radio-worker" on docker-host (RTX 2080, 8 GB): the capability worker for align_lyrics, render_art, embed.
+# It joins the "web" network like the radio stack, so the orchestrator reaches it as http://radio-worker:8765.
+# No host port and no Traefik route: only the orchestrator talks to it, with the bearer token.
+services:
+  radio-worker:
+    container_name: radio-worker
+    image: ghcr.io/helv-io/radio-worker:latest
+    restart: always
+    network_mode: web
+    runtime: nvidia
+    environment:
+      - TZ=America/New_York
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - RADIO_NODE=docker-host
+      - RADIO_WORKER_CAPABILITIES=${RADIO_WORKER_CAPABILITIES:-align_lyrics,render_art,embed}
+      - RADIO_WORKER_TOKEN=${RADIO_WORKER_TOKEN}
+      - RADIO_ART_ENGINE=diffusers
+      - RADIO_ART_SIZE=${RADIO_ART_SIZE:-512}
+      - RADIO_ART_STEPS=${RADIO_ART_STEPS:-1}
+      - RADIO_ART_OFFLOAD=${RADIO_ART_OFFLOAD:-model}
+      - RADIO_LRC_DEVICE=${RADIO_LRC_DEVICE:-cpu}
+      - RADIO_LRC_THREADS=${RADIO_LRC_THREADS:-8}
+      - RADIO_WARM=${RADIO_WARM:-1}
+    volumes:
+      - /docker/radio-worker:/models   # HF + whisper model cache (~8 GB); must be writable by uid 1000

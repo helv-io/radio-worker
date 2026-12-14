@@ -1,8 +1,10 @@
 # secrets
 radio-worker.env
 *.env
-!radio-worker.env.example
 .env*
+!radio-worker.env.example
+!.env.example
+!**/.env.example
 
 # backups kept on the host
 *.bak
