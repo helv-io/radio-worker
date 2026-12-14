@@ -1,14 +1,24 @@
 #!/usr/bin/env python3
-"""radio-worker: exposes one GPU node to the radio.helv.io orchestrator.
+"""radio-worker: a capability worker for the radio.helv.io orchestrator.
 
-Every node runs ACE Music (acemusic). A node in "shared" GPU mode (GPU-host)
-also fronts the local OpenBot / Inkling LLM router and hands the single GPU
-back and forth between the LLM and ACE, so the two never fight for VRAM.
+A worker provides some of a fixed set of capabilities, chosen by RADIO_WORKER_CAPABILITIES:
+  compose       Maestro's LLM (llama.cpp container the worker starts/stops)       POST /compose
+  render_audio  ACE Music                                                      POST /generate
+  render_art    SDXL-Turbo cover art (stable-diffusion.cpp or diffusers)       POST /art
+  align_lyrics  faster-whisper small.en + Needleman-Wunsch LRC alignment       POST /align
+  embed         bge-small text embeddings for taste similarity                 POST /embed
+GET /capabilities (and /health) advertise the set, the host and the GPU. A worker loads only the models for
+the capabilities it provides, so any stage can move to any host by changing env only.
 
-Stdlib only. Configure with environment variables (see README).
+A node in "shared" GPU mode (GPU-host) hands its single GPU back and forth between the LLM and ACE, so the
+two never fight for VRAM.
+
+The core is stdlib only. render_art with RADIO_ART_ENGINE=diffusers and embed need radio_ml.py and its
+torch stack (see requirements-ml.txt and docker/Dockerfile). Configure with environment variables (see README).
 """
 from __future__ import annotations
 
+import base64
 import glob
 import json
 import os
@@ -16,6 +26,7 @@ import pathlib
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -45,7 +56,33 @@ ACE_PORT = 23765
 # means the GPU is not free: the node reports itself busy and gives the card back.
 FOREIGN_LIMIT = int(os.environ.get("RADIO_FOREIGN_GPU_MIB", "1000"))
 OURS = ("acemusic", "llama-server", "VLLM", "EngineCore", "sd-cli")
-VERSION = "1.6.0"
+VERSION = "2.0.0"
+PROTOCOL = 1                  # capability-worker protocol version reported by /capabilities
+HOST = socket.gethostname()
+KNOWN_CAPS = ("compose", "render_audio", "render_art", "align_lyrics", "embed")
+
+
+def parse_caps(raw: str | None, shared: bool) -> set[str]:
+    """RADIO_WORKER_CAPABILITIES -> capability set. Unset keeps the v1.6 behaviour of this node
+    (render + art + lyrics, plus compose on a shared-GPU node), so an old env file still works."""
+    if raw is None or not raw.strip():
+        return {"render_audio", "render_art", "align_lyrics"} | ({"compose"} if shared else set())
+    caps = set()
+    for c in raw.replace(";", ",").split(","):
+        c = c.strip().lower()
+        if not c:
+            continue
+        if c not in KNOWN_CAPS:
+            print(f"radio-worker: ignoring unknown capability {c!r} (known: {', '.join(KNOWN_CAPS)})", flush=True)
+            continue
+        caps.add(c)
+    return caps
+
+
+CAPS = parse_caps(os.environ.get("RADIO_WORKER_CAPABILITIES"), SHARED)
+# Only a node that runs the LLM or ACE juggles its GPU and cares about foreign VRAM users.
+GPU_SWAP = bool(CAPS & {"compose", "render_audio"})
+MAX_BODY = int(os.environ.get("RADIO_MAX_BODY_MIB", "200")) * 1024 * 1024
 
 # Album art: SDXL-Turbo through stable-diffusion.cpp's sd-cli, one process per image (it loads, renders and
 # exits, so it never keeps VRAM). It runs inside gpu_lock like ACE and the LLM, on the GPU when enough is
@@ -56,6 +93,9 @@ ART_SIZE = int(os.environ.get("RADIO_ART_SIZE", "768"))
 ART_STEPS = int(os.environ.get("RADIO_ART_STEPS", "4"))
 ART_GPU_MIB = int(os.environ.get("RADIO_ART_GPU_MIB", "4000"))      # free VRAM to render on the GPU (peak ~3.1 GB)
 ART_CPU_THREADS = int(os.environ.get("RADIO_ART_CPU_THREADS", "12"))
+# sdcpp = stable-diffusion.cpp's sd-cli (above); diffusers = SDXL-Turbo fp16 through torch/diffusers (radio_ml.py),
+# with CPU offload so it fits an 8 GB Turing card. The diffusers engine never touches ACE or the LLM.
+ART_ENGINE = os.environ.get("RADIO_ART_ENGINE", "sdcpp").strip().lower()
 
 # Synced lyrics: after a render (and outside gpu_lock) radio_lrc.py aligns the lyrics against the audio on the
 # CPU (faster-whisper word timestamps + lyrics alignment, aeneas fallback) and the result carries an LRC:
@@ -64,6 +104,10 @@ LRC_DIR = pathlib.Path(__file__).resolve().parent
 LRC_PY = pathlib.Path(os.environ.get("RADIO_LRC_PYTHON", str(LRC_DIR / "aligner-venv/bin/python")))
 LRC_SCRIPT = LRC_DIR / "radio_lrc.py"
 LRC_TIMEOUT = int(os.environ.get("RADIO_LRC_TIMEOUT", "600"))
+# In-process alignment (container): import radio_lrc here and keep whisper loaded between songs instead of
+# spawning the aligner venv per song.
+LRC_INPROCESS = os.environ.get("RADIO_LRC_INPROCESS", "0").strip().lower() not in ("", "0", "no", "false")
+align_lock = threading.Lock()
 
 OUT.mkdir(parents=True, exist_ok=True)
 gpu_lock = threading.Lock()
@@ -129,6 +173,8 @@ def foreign_gpu_mib() -> int:
 
 
 def contended() -> bool:
+    if not GPU_SWAP:   # an art/lyrics/embed worker shares its card politely and never evicts anyone
+        return False
     return foreign_gpu_mib() > FOREIGN_LIMIT
 
 
@@ -279,7 +325,20 @@ def others_waiting(job: str | None = None) -> int:
         return n + (sync_waiters - (0 if job else 1))
 
 
+def ml():
+    """radio_ml (torch) is imported only by workers that provide a torch-backed capability."""
+    import radio_ml
+    return radio_ml
+
+
 def art_ready() -> bool:
+    if "render_art" not in CAPS:
+        return False
+    if ART_ENGINE == "diffusers":
+        try:
+            return ml().art_available()
+        except Exception:
+            return False
     return os.path.exists(SD_CLI) and os.path.exists(ART_MODEL)
 
 
@@ -299,6 +358,11 @@ def render_art(prompt: str, seed: int, out: pathlib.Path, job: str | None = None
     prompt = " ".join(str(prompt).split())[:1500]
     if not prompt or prompt.startswith("-"):
         raise ValueError("art prompt required")
+    if ART_ENGINE == "diffusers":
+        state["phase"] = "painting"
+        res = ml().paint(prompt, int(seed), out)
+        log(f"art {out.name} on {res.get('backend')} in {res.get('seconds')}s")
+        return {"file": f"/files/{out.name}", **res}
     backend = "cpu"
     if not contended():
         if ace_loaded() and gpu_free_mib() < ART_GPU_MIB and not others_waiting(job):
@@ -335,8 +399,11 @@ def art(body: dict) -> dict:
     out = OUT / f"art-{uuid.uuid4().hex}.png"
     with jobs_lock:
         sync_waiters += 1
+    if "render_art" not in CAPS:
+        raise LookupError("capability render_art is not provided by this worker")
     try:
-        with gpu_lock:
+        lock = gpu_lock if ART_ENGINE != "diffusers" else ml().art_lock
+        with lock:
             state["last_use"] = time.time()
             try:
                 return render_art(body.get("prompt") or "", int(body.get("seed") or 0), out)
@@ -418,41 +485,146 @@ def list_jobs() -> list[dict]:
 def generate(body: dict, job: str | None = None) -> dict:
     job = job or uuid.uuid4().hex
     res = _generate(body, job)
-    try:
-        lrc = sync_lyrics(body, job, OUT / f"{job}.flac")
-        if lrc:
-            res["lrc"] = lrc
-    except Exception as e:
-        log("lyrics sync for", job, "skipped:", e)
+    # The capability orchestrator sends align=false and routes align_lyrics on its own (maybe to another host).
+    # An older orchestrator leaves it out and gets the LRC in the render result, as before.
+    if "align_lyrics" in CAPS and body.get("align", True):
+        try:
+            lrc = sync_lyrics(body, job, OUT / f"{job}.flac")
+            if lrc:
+                res["lrc"] = lrc
+        except Exception as e:
+            log("lyrics sync for", job, "skipped:", e)
     return res
 
 
+def aligner_ready() -> bool:
+    if LRC_INPROCESS:
+        return LRC_SCRIPT.exists()
+    return LRC_PY.exists() and LRC_SCRIPT.exists()
+
+
 def sync_lyrics(body: dict, job: str, audio: pathlib.Path) -> dict | None:
-    """Line-level LRC for a finished render (CPU only, runs after the GPU is released)."""
+    """Line-level LRC for a finished render (runs after the GPU is released)."""
     lyrics = (body.get("lyrics") or "").strip()
     spec = ((body.get("meta") or {}).get("spec") or {})
     if not lyrics or spec.get("instrumental") or not audio.exists():
         return None
-    if not (LRC_PY.exists() and LRC_SCRIPT.exists()):
+    return align_audio(audio, lyrics, str(spec.get("title") or ""), str((body.get("meta") or {}).get("user") or ""), job)
+
+
+def align_audio(audio: pathlib.Path, lyrics: str, title: str, artist: str, job: str) -> dict | None:
+    """faster-whisper + Needleman-Wunsch LRC for one audio file. None when there is nothing to time."""
+    if not aligner_ready():
         return None
-    lyr = OUT / f"{job}.lyr.txt"
     out = OUT / f"{job}.lrc"
-    lyr.write_text(lyrics)
-    try:
-        r = run(["nice", "-n", "10", str(LRC_PY), str(LRC_SCRIPT), "align", "--audio", str(audio),
-                 "--lyrics-file", str(lyr), "--title", str(spec.get("title") or ""),
-                 "--artist", str((body.get("meta") or {}).get("user") or ""), "--out", str(out)],
-                timeout=LRC_TIMEOUT)
-    finally:
-        lyr.unlink(missing_ok=True)
-    if r.returncode != 0:
-        raise RuntimeError(f"radio_lrc exited {r.returncode}: {(r.stderr or '')[-400:]}")
-    info = json.loads(r.stdout.strip().splitlines()[-1])
+    if LRC_INPROCESS:
+        import radio_lrc
+        with align_lock:   # one whisper model, one song at a time
+            state["phase"] = "aligning"
+            try:
+                a = radio_lrc.align(str(audio), lyrics)
+            finally:
+                state["phase"] = "idle"
+        lrc = radio_lrc.lrc_text(a["lines"], title, artist, "", a.get("duration")) if a["lines"] else ""
+        if lrc:
+            out.write_text(lrc)
+        info = {**{k: v for k, v in a.items() if k != "lines"}, "lrc": lrc}
+    else:
+        lyr = OUT / f"{job}.lyr.txt"
+        lyr.write_text(lyrics)
+        try:
+            r = run(["nice", "-n", "10", str(LRC_PY), str(LRC_SCRIPT), "align", "--audio", str(audio),
+                     "--lyrics-file", str(lyr), "--title", title, "--artist", artist, "--out", str(out)],
+                    timeout=LRC_TIMEOUT)
+        finally:
+            lyr.unlink(missing_ok=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"radio_lrc exited {r.returncode}: {(r.stderr or '')[-400:]}")
+        info = json.loads(r.stdout.strip().splitlines()[-1])
     if not info.get("lrc"):
         return None
     log(f"lyrics synced {job}: {info.get('aligner')} coverage {info.get('coverage')} in {info.get('seconds')}s")
     return {"file": f"/files/{job}.lrc", "text": info["lrc"], "aligner": info.get("aligner"),
             "coverage": info.get("coverage"), "seconds": info.get("seconds")}
+
+
+ALIGN_FORMATS = ("flac", "mp3", "wav", "ogg")
+
+
+def align(body: dict) -> dict:
+    """POST /align {lyrics, audio_b64, format?, title?, artist?} -> {text, aligner, coverage, seconds, node}.
+    The LRC comes back inline; nothing is kept on the worker."""
+    if "align_lyrics" not in CAPS:
+        raise LookupError("capability align_lyrics is not provided by this worker")
+    lyrics = (body.get("lyrics") or "").strip()
+    if not lyrics:
+        raise ValueError("lyrics required")
+    fmt = str(body.get("format") or "flac").lower()
+    if fmt not in ALIGN_FORMATS:
+        raise ValueError(f"format must be one of {', '.join(ALIGN_FORMATS)}")
+    try:
+        raw = base64.b64decode(body.get("audio_b64") or "", validate=True)
+    except Exception:
+        raise ValueError("audio_b64 must be base64")
+    if len(raw) < 1000:
+        raise ValueError("audio_b64 required")
+    job = "align-" + uuid.uuid4().hex
+    audio = OUT / f"{job}.{fmt}"
+    audio.write_bytes(raw)
+    t = time.time()
+    try:
+        state["last_use"] = time.time()
+        res = align_audio(audio, lyrics, str(body.get("title") or ""), str(body.get("artist") or ""), job)
+    finally:
+        audio.unlink(missing_ok=True)
+        (OUT / f"{job}.lrc").unlink(missing_ok=True)
+        state["last_use"] = time.time()
+    if res is None and not aligner_ready():
+        raise RuntimeError("the lyrics aligner is not installed on this worker")
+    res = res or {"text": "", "aligner": None, "coverage": 0.0, "seconds": round(time.time() - t, 1)}
+    res.pop("file", None)
+    return {**res, "node": NODE}
+
+
+def embed(body: dict) -> dict:
+    """POST /embed {texts: [...]} -> {model, dim, vectors} (L2-normalised, so a dot product is the cosine)."""
+    if "embed" not in CAPS:
+        raise LookupError("capability embed is not provided by this worker")
+    texts = body.get("texts")
+    if not isinstance(texts, list) or not texts or len(texts) > 256:
+        raise ValueError("texts must be a list of 1-256 strings")
+    texts = [" ".join(str(x).split())[:512] for x in texts]
+    if not all(texts):
+        raise ValueError("texts must not be empty")
+    state["last_use"] = time.time()
+    return {**ml().embed(texts), "node": NODE}
+
+
+def engines() -> dict:
+    out = {}
+    if "compose" in CAPS:
+        out["compose"] = LLM_MODEL or "llama.cpp"
+    if "render_audio" in CAPS:
+        out["render_audio"] = f"ACE Music ({PRECISION})"
+    if "render_art" in CAPS:
+        out["render_art"] = ("SDXL-Turbo fp16 (diffusers)" if ART_ENGINE == "diffusers"
+                             else "SDXL-Turbo q8_0 (stable-diffusion.cpp)")
+    if "align_lyrics" in CAPS:
+        out["align_lyrics"] = "faster-whisper " + os.environ.get("RADIO_LRC_MODEL", "small.en") + " + Needleman-Wunsch"
+    if "embed" in CAPS:
+        out["embed"] = os.environ.get("RADIO_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
+    return out
+
+
+def capabilities() -> dict:
+    """GET /capabilities: what this worker does, where, and on which GPU. No secrets; no auth needed."""
+    ready = {c: True for c in CAPS}
+    if "render_art" in CAPS:
+        ready["render_art"] = art_ready()
+    if "align_lyrics" in CAPS:
+        ready["align_lyrics"] = aligner_ready()
+    return {"protocol": PROTOCOL, "node": NODE, "host": HOST, "version": VERSION,
+            "capabilities": sorted(CAPS), "ready": ready, "engines": engines(), "gpu": gpu_mem()}
 
 
 def _generate(body: dict, job: str | None = None) -> dict:
@@ -503,7 +675,8 @@ def _generate(body: dict, job: str | None = None) -> dict:
                "title": info.get("title"), "seconds": secs, "plan": info.get("plan"),
                "seed": info.get("seed"), "ace_id": info.get("id")}
         a = body.get("art") or {}
-        if a.get("prompt") and art_ready():   # best effort: the song never waits on, or fails for, its cover
+        # Legacy bundling (orchestrators before the capability scheduler): paint in the same job when asked.
+        if a.get("prompt") and ART_ENGINE != "diffusers" and art_ready():   # best effort: the song never waits on, or fails for, its cover
             try:
                 res["cover"] = render_art(a["prompt"], int(a.get("seed") or 0), OUT / f"{job}.png", job)
             except Exception as e:
@@ -539,8 +712,8 @@ def parse_json(text: str) -> dict:
 
 def compose(body: dict) -> dict:
     global sync_waiters
-    if not SHARED:
-        raise LookupError("this node has no LLM")
+    if "compose" not in CAPS:
+        raise LookupError("capability compose is not provided by this worker")
     with jobs_lock:
         sync_waiters += 1
     try:
@@ -587,13 +760,14 @@ def _compose(body: dict) -> dict:
 
 
 def health() -> dict:
-    h = {"node": NODE, "version": VERSION, "shared_gpu": SHARED, "phase": state["phase"],
-         "busy": gpu_lock.locked(), "ace_loaded": ace_loaded(), "gpu": gpu_mem(),
-         "foreign_mib": foreign_gpu_mib(), "contended": contended(),
+    h = {"node": NODE, "host": HOST, "version": VERSION, "protocol": PROTOCOL, "capabilities": sorted(CAPS),
+         "shared_gpu": SHARED, "phase": state["phase"],
+         "busy": gpu_lock.locked(), "ace_loaded": "render_audio" in CAPS and ace_loaded(), "gpu": gpu_mem(),
+         "foreign_mib": foreign_gpu_mib() if GPU_SWAP else 0, "contended": contended(),
          "jobs_done": state["jobs_done"], "last_rtf": state["last_rtf"], "last_error": state["last_error"],
          "art": art_ready(),
          "idle_seconds": round(time.time() - state["last_use"]) if state["last_use"] else None}
-    if SHARED:
+    if SHARED and "compose" in CAPS:
         st = unit_state()
         h["llm"] = {"unit": st, "external_client": st == "active" and not gpu_lock.locked() and llm_clients()}
     return h
@@ -609,7 +783,9 @@ def idle_loop():
             with jobs_lock:
                 for k in [k for k, v in JOBS.items() if v.get("finished") and time.time() - v["finished"] > 6 * 3600]:
                     JOBS.pop(k, None)
-            if gpu_lock.locked():
+            if "radio_ml" in sys.modules:
+                sys.modules["radio_ml"].idle_tick()
+            if not GPU_SWAP or gpu_lock.locked():
                 continue
             if ace_loaded() and contended():
                 with gpu_lock:
@@ -659,6 +835,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self._send(200, health())
+        if self.path == "/capabilities":
+            return self._send(200, capabilities())
         if not self._authed():
             return
         if self.path == "/jobs":
@@ -690,8 +868,13 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authed():
             return
         try:
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > MAX_BODY:
+                raise ValueError("request body too large")
+            body = json.loads(self.rfile.read(n) or b"{}")
             if self.path == "/generate":
+                if "render_audio" not in CAPS:
+                    raise LookupError("capability render_audio is not provided by this worker")
                 if SHARED and gpu_lock.locked() and body.get("nowait"):
                     raise Busy("node busy")
                 if body.get("async"):
@@ -701,7 +884,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, compose(body))
             if self.path == "/art":
                 return self._send(200, art(body))
+            if self.path == "/align":
+                return self._send(200, align(body))
+            if self.path == "/embed":
+                return self._send(200, embed(body))
             if self.path == "/release":
+                if "render_audio" not in CAPS:
+                    return self._send(200, {"ok": True})
                 with gpu_lock:
                     unload_ace()
                 return self._send(200, {"ok": True})
@@ -718,9 +907,25 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, {"error": str(e)[:1500]})
 
 
+def warm():
+    """RADIO_WARM=1: load this worker's torch models at start, so the first song does not pay for it."""
+    try:
+        if "embed" in CAPS or ("render_art" in CAPS and ART_ENGINE == "diffusers"):
+            ml().warm(embed="embed" in CAPS, art="render_art" in CAPS and ART_ENGINE == "diffusers")
+        if "align_lyrics" in CAPS and LRC_INPROCESS:
+            import radio_lrc
+            radio_lrc.load_model()
+        log("models warm")
+    except Exception as e:
+        log("warm-up failed (models load on first use):", e)
+
+
 def main():
-    log(f"radio-worker {VERSION} node={NODE} shared={SHARED} port={PORT}")
-    if SHARED and not ace_loaded() and unit_state() == "inactive":
+    log(f"radio-worker {VERSION} node={NODE} host={HOST} port={PORT} capabilities={','.join(sorted(CAPS)) or '-'}"
+        f" shared={SHARED} art_engine={ART_ENGINE}")
+    if os.environ.get("RADIO_WARM", "0").strip().lower() not in ("", "0", "no", "false"):
+        threading.Thread(target=warm, daemon=True).start()
+    if SHARED and "compose" in CAPS and not ace_loaded() and unit_state() == "inactive":
         state["last_use"] = time.time()   # we may have stopped Inkling before a restart: let the idle loop give it back
     threading.Thread(target=idle_loop, daemon=True).start()
     ThreadingHTTPServer.daemon_threads = True

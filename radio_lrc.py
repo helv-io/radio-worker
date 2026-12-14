@@ -15,10 +15,14 @@ from __future__ import annotations
 
 import argparse, datetime, difflib, json, os, re, shutil, subprocess, sys, tempfile, time, unicodedata
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 WHISPER_MODEL = os.environ.get("RADIO_LRC_MODEL", "small.en")
 MODEL_DIR = os.environ.get("RADIO_LRC_MODEL_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "models"))
 THREADS = int(os.environ.get("RADIO_LRC_THREADS", "12"))
+# cpu (default, int8) or cuda (float16). cuda needs CTranslate2's CUDA 12 cuBLAS/cuDNN 9 libraries; when it cannot
+# start, the aligner falls back to the CPU instead of failing the song.
+DEVICE = os.environ.get("RADIO_LRC_DEVICE", "cpu").strip().lower() or "cpu"
+COMPUTE = os.environ.get("RADIO_LRC_COMPUTE", "").strip()
 USE_PROMPT = os.environ.get("RADIO_LRC_PROMPT", "0") not in ("0", "no", "false")
 MIN_COVERAGE = 0.35
 RETRY_BELOW = 0.8
@@ -48,14 +52,42 @@ def norm_words(s: str) -> list[str]:
 _model = None
 
 
-def transcribe(audio: str, prompt: str, cond: bool = False) -> list[tuple[str, float, float]]:
+def load_model():
+    """The whisper model, loaded once per process (cuda when asked and available, else cpu int8)."""
     global _model
+    if _model is not None:
+        return _model
     from faster_whisper import WhisperModel
-    if _model is None:
-        _model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8", cpu_threads=THREADS,
-                              download_root=MODEL_DIR)
+    if DEVICE == "cuda":
+        try:
+            _model = WhisperModel(WHISPER_MODEL, device="cuda", compute_type=COMPUTE or "float16",
+                                  download_root=MODEL_DIR)
+            return _model
+        except Exception as e:
+            print("whisper on cuda unavailable (%s); using the cpu" % e, file=sys.stderr)
+    _model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type=COMPUTE if DEVICE == "cpu" and COMPUTE else "int8",
+                          cpu_threads=THREADS, download_root=MODEL_DIR)
+    return _model
+
+
+def _decode(audio: str, prompt: str, cond: bool):
     segs, _ = _model.transcribe(audio, language="en", word_timestamps=True, vad_filter=False,
                                 initial_prompt=prompt[-800:] if (prompt and USE_PROMPT) else None, condition_on_previous_text=cond)
+    return list(segs)   # segments are lazy: decode now so a CUDA library failure surfaces here
+
+
+def transcribe(audio: str, prompt: str, cond: bool = False) -> list[tuple[str, float, float]]:
+    global _model, DEVICE
+    load_model()
+    try:
+        segs = _decode(audio, prompt, cond)
+    except RuntimeError as e:
+        if DEVICE != "cuda":
+            raise
+        print("whisper on cuda failed (%s); switching to the cpu" % e, file=sys.stderr)
+        DEVICE, _model = "cpu", None
+        load_model()
+        segs = _decode(audio, prompt, cond)
     words = []
     for s in segs:
         for w in (s.words or []):
@@ -220,7 +252,12 @@ def align(audio: str, lyrics: str, duration: float | None = None) -> dict:
     except Exception as e:
         print("whisper alignment failed: %s" % e, file=sys.stderr)
     if not out or cov < MIN_COVERAGE:
-        out, aligner = align_aeneas(audio, lines), "aeneas (eSpeak+DTW) fallback"
+        try:
+            out, aligner = align_aeneas(audio, lines), "aeneas (eSpeak+DTW) fallback"
+        except ImportError:   # no aeneas here (the container): keep whatever whisper managed
+            if not out:
+                return {"lines": [], "aligner": None, "coverage": round(cov, 3),
+                        "seconds": round(time.time() - t0, 1), "duration": duration}
     return {"lines": out, "aligner": aligner, "coverage": round(cov, 3), "seconds": round(time.time() - t0, 1),
             "duration": duration}
 
