@@ -73,7 +73,7 @@ advertise them.
 ## yolo: container worker (Komodo stack `radio-worker`)
 
 `deploy/yolo/compose.yaml` is the stack; `deploy/yolo/.env.example` lists its environment (`RADIO_WORKER_TOKEN` is
-a `CHANGE_ME` placeholder). The image is built from `docker/Dockerfile` (`pytorch/pytorch:latest` + diffusers,
+a `CHANGE_ME` placeholder). The image is built from `docker/Dockerfile` (`python:3.15.3-slim` + torch, diffusers,
 sentence-transformers, faster-whisper) and published as `ghcr.io/helv-io/radio-worker:latest` by the Release
 workflow on a `v*` tag. It joins the `web` network, so the orchestrator reaches it at `http://radio-worker:8765`;
 models are cached in `/docker/radio-worker` (writable by uid 1000).

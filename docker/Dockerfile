@@ -2,8 +2,10 @@
 # The image carries everything a container worker can provide without host tools: SDXL-Turbo through diffusers,
 # faster-whisper + the Needleman-Wunsch LRC aligner, and bge-small embeddings. ACE Music and the llama.cpp LLM stay
 # native on Supremacy (compose / render_audio), so this image never loads them.
-# pytorch/pytorch:latest brings CUDA, cuDNN and a matching torch (fp16 on Turing; no bf16/FP8 needed).
-FROM pytorch/pytorch:latest
+# Same Python as the orchestrator image (3.15 is the current stable line). torch comes from PyPI with its CUDA 13
+# libraries (yolo's driver 610 supports CUDA 13; fp16 on Turing, no bf16/FP8 needed). pytorch/pytorch:latest is
+# not used: that tag is stale (torch 2.2, Python 3.10) and current diffusers/transformers refuse it.
+FROM python:3.15.3-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
     DEBIAN_FRONTEND=noninteractive TZ=America/New_York \
