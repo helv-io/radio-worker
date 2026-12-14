@@ -1,0 +1,731 @@
+#!/usr/bin/env python3
+"""radio-worker: exposes one GPU node to the radio.helv.io orchestrator.
+
+Every node runs ACE Music (acemusic). A node in "shared" GPU mode (Supremacy)
+also fronts the local OpenBot / Inkling LLM router and hands the single GPU
+back and forth between the LLM and ACE, so the two never fight for VRAM.
+
+Stdlib only. Configure with environment variables (see README).
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import pathlib
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOME = pathlib.Path.home()
+NODE = os.environ.get("RADIO_NODE") or socket.gethostname()
+SHARED = os.environ.get("RADIO_GPU_MODE", "dedicated") == "shared"
+TOKEN = os.environ.get("RADIO_WORKER_TOKEN", "")
+PORT = int(os.environ.get("RADIO_WORKER_PORT", "8765"))
+IDLE_UNLOAD = int(os.environ.get("RADIO_IDLE_UNLOAD", "150" if SHARED else "900"))
+LLM_URL = os.environ.get("RADIO_LLM_URL", "http://127.0.0.1:8080").rstrip("/")
+LLM_MODEL = os.environ.get("RADIO_LLM_MODEL", "")
+PRECISION = os.environ.get("RADIO_ACE_PRECISION", "int8")
+OUT = pathlib.Path(os.environ.get("RADIO_WORKER_OUT", str(HOME / ".cache/radio-worker")))
+ACE = shutil.which("acemusic") or str(HOME / ".local/bin/acemusic")
+UNIT = os.environ.get("RADIO_LLM_UNIT", "inkling-llama-server.service")
+# v1.6.0: when set, the LLM is a Docker container (Komodo stack radio-llm, restart "no") that this worker
+# starts/stops instead of a systemd --user unit.
+CONTAINER = os.environ.get("RADIO_LLM_CONTAINER", "").strip()
+LLM_PORT = int(os.environ.get("RADIO_LLM_BACKEND_PORT", "8090"))
+ACE_PORT = 23765
+# Someone else (a game, a Plex transcode, Sunshine streaming a game...) using more than this much VRAM
+# means the GPU is not free: the node reports itself busy and gives the card back.
+FOREIGN_LIMIT = int(os.environ.get("RADIO_FOREIGN_GPU_MIB", "1000"))
+OURS = ("acemusic", "llama-server", "VLLM", "EngineCore", "sd-cli")
+VERSION = "1.6.0"
+
+# Album art: SDXL-Turbo through stable-diffusion.cpp's sd-cli, one process per image (it loads, renders and
+# exits, so it never keeps VRAM). It runs inside gpu_lock like ACE and the LLM, on the GPU when enough is
+# free (next to ACE, or after stopping Inkling exactly like ACE does), else on the CPU (~40 s).
+SD_CLI = os.environ.get("RADIO_SD_CLI", str(HOME / ".local/opt/sdcpp/sd-cli"))
+ART_MODEL = os.environ.get("RADIO_ART_MODEL", str(HOME / "models/sdxl-turbo/sdxl_turbo_q8_0.gguf"))
+ART_SIZE = int(os.environ.get("RADIO_ART_SIZE", "768"))
+ART_STEPS = int(os.environ.get("RADIO_ART_STEPS", "4"))
+ART_GPU_MIB = int(os.environ.get("RADIO_ART_GPU_MIB", "4000"))      # free VRAM to render on the GPU (peak ~3.1 GB)
+ART_CPU_THREADS = int(os.environ.get("RADIO_ART_CPU_THREADS", "12"))
+
+# Synced lyrics: after a render (and outside gpu_lock) radio_lrc.py aligns the lyrics against the audio on the
+# CPU (faster-whisper word timestamps + lyrics alignment, aeneas fallback) and the result carries an LRC:
+# result["lrc"] = {"file": "/files/<job>.lrc", "text": <LRC>, "aligner", "coverage", "seconds"}. Never fails a song.
+LRC_DIR = pathlib.Path(__file__).resolve().parent
+LRC_PY = pathlib.Path(os.environ.get("RADIO_LRC_PYTHON", str(LRC_DIR / "aligner-venv/bin/python")))
+LRC_SCRIPT = LRC_DIR / "radio_lrc.py"
+LRC_TIMEOUT = int(os.environ.get("RADIO_LRC_TIMEOUT", "600"))
+
+OUT.mkdir(parents=True, exist_ok=True)
+gpu_lock = threading.Lock()
+sync_waiters = 0           # synchronous callers (/art, /compose) waiting for or holding gpu_lock
+JOBS: dict[str, dict] = {}     # async jobs: id -> {status, meta, result, error, created}
+jobs_lock = threading.Lock()
+state = {
+    "phase": "idle",          # idle | loading | generating | composing | unloading
+    "last_use": 0.0,
+    "jobs_done": 0,
+    "last_error": "",
+    "last_rtf": None,
+    "started": time.time(),
+}
+
+
+class Busy(Exception):
+    """The GPU is held by someone else (Inkling serving a client). Try another node."""
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def run(argv, timeout=60, **kw):
+    return subprocess.run(argv, text=True, capture_output=True, timeout=timeout,
+                          stdin=subprocess.DEVNULL, cwd=str(HOME), **kw)
+
+
+def port_open(port: int) -> bool:
+    with socket.socket() as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def gpu_mem():
+    try:
+        r = run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total",
+                 "--format=csv,noheader,nounits"], timeout=15)
+        name, used, total = [p.strip() for p in r.stdout.splitlines()[0].split(",")]
+        return {"name": name, "used": int(used), "total": int(total)}
+    except Exception:
+        return None
+
+
+def foreign_gpu_mib() -> int:
+    """VRAM held by processes that are neither ACE nor the LLM."""
+    try:
+        r = run(["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory",
+                 "--format=csv,noheader,nounits"], timeout=15)
+        total = 0
+        for line in r.stdout.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 3:
+                continue
+            name, mib = ",".join(parts[1:-1]), parts[-1]
+            if any(o in name for o in OURS) or not mib.isdigit():
+                continue
+            total += int(mib)
+        return total
+    except Exception:
+        return 0
+
+
+def contended() -> bool:
+    return foreign_gpu_mib() > FOREIGN_LIMIT
+
+
+# ---------- shared GPU (Supremacy): Inkling <-> ACE hand-off ----------
+
+def unit_state() -> str:
+    """systemd-style state of the LLM: active | activating | inactive | failed | missing."""
+    if CONTAINER:
+        r = run(["docker", "inspect", "-f", "{{.State.Status}}", CONTAINER], timeout=15)
+        st = (r.stdout or "").strip()
+        if r.returncode != 0 or not st:
+            return "missing"
+        return {"running": "active", "restarting": "activating", "dead": "failed"}.get(st, "inactive")
+    r = run(["systemctl", "--user", "is-active", UNIT], timeout=15)
+    return (r.stdout or r.stderr).strip() or "unknown"
+
+
+def llm_clients() -> bool:
+    r = run(["ss", "-Htn", "state", "established", f"( sport = :{LLM_PORT} )"], timeout=10)
+    return bool(r.stdout.strip())
+
+
+def wait_vram_below(mib: int, timeout: float):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        g = gpu_mem()
+        if g is None or g["used"] < mib:
+            return
+        time.sleep(1)
+
+
+def stop_inkling():
+    st = unit_state()
+    if st in ("inactive", "failed", "missing"):
+        return
+    # Inkling may be mid-request for someone else; give it a short grace period.
+    for _ in range(10):
+        if not llm_clients():
+            break
+        time.sleep(1)
+    else:
+        raise Busy("Inkling is serving a client")
+    log("stopping Inkling to free the GPU")
+    if CONTAINER:
+        run(["docker", "stop", "-t", "30", CONTAINER], timeout=90)
+    else:
+        run(["systemctl", "--user", "stop", UNIT], timeout=90)
+    wait_vram_below(6000, 45)
+
+
+def start_inkling():
+    if unit_state() in ("active", "activating"):
+        return
+    log("starting Inkling")
+    if CONTAINER:
+        r = run(["docker", "start", CONTAINER], timeout=90)
+        if r.returncode != 0:
+            raise RuntimeError("could not start LLM container: " + (r.stderr or r.stdout)[-300:])
+    else:
+        run(["systemctl", "--user", "start", UNIT], timeout=90)
+
+
+# ---------- ACE ----------
+
+LM_GLOB = str(HOME / ".local/share/acemusic/runtime/*/venv/lib/python3*/site-packages/acemusic/backend/pytorch/lm.py")
+FP16_EXPR = ('dtype=__import__("os").environ.get("ACEMUSIC_LM_DTYPE") or ("float16" if '
+             '__import__("torch").cuda.get_device_capability(0)[0] < 8 else "bfloat16"),')
+
+
+def patch_fp16():
+    """Turing (sm_7x) has no bf16; acemusic update/setup wipes this patch, so re-apply every load."""
+    for path in glob.glob(LM_GLOB):
+        p = pathlib.Path(path)
+        src = p.read_text()
+        if 'dtype="bfloat16",' in src:
+            if not p.with_suffix(".py.orig").exists():
+                p.with_suffix(".py.orig").write_text(src)
+            p.write_text(src.replace('dtype="bfloat16",', FP16_EXPR, 1))
+            log("re-applied fp16 LM patch", path)
+
+
+LM_SHARE_LINE = '        options["gpu_memory_utilization"] = gpu_memory_utilization\n'
+LM_SHARE_MAX = os.environ.get("RADIO_LM_SHARE_MAX", "").strip()
+
+
+def patch_lm_share():
+    """vLLM refuses to start unless share x card is free. With a game or desktop holding ~1.3 GB next to
+    the DiT, Supremacy's 0.5 share (7.77 GiB) is just out of reach although the LM needs far less
+    (its KV cache is sized explicitly). The share comes from acemusic's Rust planner as a CLI flag, so
+    RADIO_LM_SHARE_MAX caps it inside the LM worker. Re-applied every load (acemusic update wipes it)."""
+    if not LM_SHARE_MAX:
+        return
+    cap = float(LM_SHARE_MAX)
+    want = f'        options["gpu_memory_utilization"] = min(gpu_memory_utilization, {cap})  # radio-worker cap\n'
+    for path in glob.glob(LM_GLOB):
+        p = pathlib.Path(path)
+        lines = p.read_text().splitlines(keepends=True)
+        out, changed = [], False
+        for ln in lines:
+            if ln == LM_SHARE_LINE or ln.endswith("# radio-worker cap\n"):
+                changed |= ln != want
+                ln = want
+            out.append(ln)
+        if changed:
+            p.write_text("".join(out))
+            log("applied LM share cap", cap, path)
+
+
+def ace_loaded() -> bool:
+    return port_open(ACE_PORT)
+
+
+def ensure_ace():
+    if ace_loaded():
+        return
+    if contended():
+        raise Busy(f"GPU in use by something else ({foreign_gpu_mib()} MiB)")
+    state["phase"] = "loading"
+    if SHARED:
+        stop_inkling()
+    patch_fp16()
+    patch_lm_share()
+    log("starting ACE service", PRECISION)
+    t = time.time()
+    r = run([ACE, "service", "start", "--precision", PRECISION], timeout=1500)
+    if not ace_loaded():
+        if SHARED:
+            start_inkling()
+        raise RuntimeError("ACE service did not start: " + (r.stderr or r.stdout)[-800:])
+    log(f"ACE ready in {time.time() - t:.0f}s")
+
+
+def unload_ace(restart_llm: bool = True):
+    if ace_loaded():
+        state["phase"] = "unloading"
+        log("stopping ACE service")
+        run([ACE, "service", "stop"], timeout=180)
+    if SHARED and restart_llm:
+        start_inkling()
+    state["phase"] = "idle"
+
+
+def others_waiting(job: str | None = None) -> int:
+    """Work queued behind the current holder of gpu_lock (every async job that is queued or running other
+    than `job`, plus synchronous /art and /compose callers)."""
+    with jobs_lock:
+        n = sum(1 for k, r in JOBS.items() if k != job and r.get("status") in ("queued", "running"))
+        return n + (sync_waiters - (0 if job else 1))
+
+
+def art_ready() -> bool:
+    return os.path.exists(SD_CLI) and os.path.exists(ART_MODEL)
+
+
+def gpu_free_mib() -> int:
+    g = gpu_mem()
+    return g["total"] - g["used"] if g else 0
+
+
+def render_art(prompt: str, seed: int, out: pathlib.Path, job: str | None = None) -> dict:
+    """Render one cover. Caller holds gpu_lock. Picks GPU or CPU; a GPU failure retries on the CPU.
+
+    ACE stays resident between songs, which leaves too little VRAM for SDXL-Turbo (the cover would fall back to
+    the CPU, ~33 s instead of ~2.5 s). When nothing else is queued behind this job, ACE is stopped first;
+    the next song reloads it. If more work is queued, ACE stays loaded and the cover takes the CPU path."""
+    if not art_ready():
+        raise RuntimeError("album art model not installed")
+    prompt = " ".join(str(prompt).split())[:1500]
+    if not prompt or prompt.startswith("-"):
+        raise ValueError("art prompt required")
+    backend = "cpu"
+    if not contended():
+        if ace_loaded() and gpu_free_mib() < ART_GPU_MIB and not others_waiting(job):
+            log("freeing ACE before the cover paint (nothing else queued)")
+            unload_ace(restart_llm=False)   # Inkling stays down for the paint; the idle loop brings it back
+        if gpu_free_mib() < ART_GPU_MIB and SHARED and not ace_loaded():
+            try:
+                stop_inkling()   # same hand-off as ACE; the idle loop gives the GPU back to Inkling later
+            except Busy:
+                pass
+        if gpu_free_mib() >= ART_GPU_MIB:
+            backend = "gpu"
+    base = [SD_CLI, "-m", ART_MODEL, "-p", prompt, "--cfg-scale", "1", "--steps", str(ART_STEPS),
+            "--sampling-method", "euler_a", "-W", str(ART_SIZE), "-H", str(ART_SIZE), "-s", str(int(seed) & 0x7FFFFFFF),
+            "-o", str(out)]
+    for attempt in ([backend] if backend == "cpu" else ["gpu", "cpu"]):
+        argv = base + (["--vae-tiling"] if attempt == "gpu" else ["--backend", "cpu", "-t", str(ART_CPU_THREADS)])
+        out.unlink(missing_ok=True)
+        state["phase"] = "painting"
+        t = time.time()
+        r = run(argv, timeout=600)
+        took = round(time.time() - t, 1)
+        if r.returncode == 0 and out.exists() and out.stat().st_size > 1000:
+            log(f"art {out.name} on {attempt} in {took}s")
+            return {"file": f"/files/{out.name}", "seconds": took, "backend": attempt, "seed": int(seed),
+                    "prompt": prompt, "size": ART_SIZE, "engine": "SDXL-Turbo q8_0 (stable-diffusion.cpp)"}
+        log(f"art on {attempt} failed ({r.returncode}):", (r.stderr or r.stdout)[-400:])
+    raise RuntimeError("album art render failed")
+
+
+def art(body: dict) -> dict:
+    """POST /art: one cover on its own (backfill). Synchronous."""
+    global sync_waiters
+    out = OUT / f"art-{uuid.uuid4().hex}.png"
+    with jobs_lock:
+        sync_waiters += 1
+    try:
+        with gpu_lock:
+            state["last_use"] = time.time()
+            try:
+                return render_art(body.get("prompt") or "", int(body.get("seed") or 0), out)
+            finally:
+                state["last_use"] = time.time()
+                state["phase"] = "idle"
+    finally:
+        with jobs_lock:
+            sync_waiters -= 1
+
+
+def check_body(body: dict):
+    caption = (body.get("caption") or "").strip()
+    if not caption or caption.startswith("-"):
+        raise ValueError("caption required (cannot start with '-')")
+
+
+def submit(body: dict) -> dict:
+    """Queue a render and return at once. The result (and the caller's meta) is kept on disk, so a
+    finished song survives an orchestrator redeploy and can be adopted later via GET /jobs."""
+    check_body(body)
+    if contended() and not gpu_lock.locked():
+        raise Busy(f"GPU in use by something else ({foreign_gpu_mib()} MiB)")
+    job = uuid.uuid4().hex
+    rec = {"job": job, "status": "queued", "meta": body.get("meta"), "created": time.time(), "node": NODE}
+    with jobs_lock:
+        JOBS[job] = rec
+
+    def work():
+        try:
+            rec["status"] = "running"
+            rec["result"] = generate(body, job)
+            rec["status"] = "done"
+        except Exception as e:
+            msg = str(e)
+            # Not enough VRAM next to a game/desktop is "busy", not a failure: the orchestrator reroutes.
+            vram = any(k in msg for k in ("Free memory on device", "out of memory", "CUDA error: out of memory"))
+            rec["status"], rec["error"] = ("busy" if vram else "error"), msg[:1500]
+            state["last_error"] = f"{time.strftime('%H:%M:%S')} {e}"[:600]
+            log("job", job, "failed:", e)
+        rec["finished"] = time.time()
+        try:
+            (OUT / f"{job}.json").write_text(json.dumps(rec))
+        except Exception as e:
+            log("could not persist job", job, e)
+
+    threading.Thread(target=work, daemon=True).start()
+    return {"job": job, "status": "queued"}
+
+
+def job_info(job: str) -> dict | None:
+    with jobs_lock:
+        rec = JOBS.get(job)
+    if rec:
+        return rec
+    p = OUT / f"{job}.json"
+    if p.exists():
+        try:
+            return json.loads(p.read_text())
+        except Exception:
+            return None
+    return None
+
+
+def list_jobs() -> list[dict]:
+    seen = {}
+    for p in OUT.glob("*.json"):
+        try:
+            rec = json.loads(p.read_text())
+            seen[rec["job"]] = rec
+        except Exception:
+            pass
+    with jobs_lock:
+        for k, v in JOBS.items():
+            seen[k] = v
+    return sorted(seen.values(), key=lambda r: r.get("created", 0))
+
+
+def generate(body: dict, job: str | None = None) -> dict:
+    job = job or uuid.uuid4().hex
+    res = _generate(body, job)
+    try:
+        lrc = sync_lyrics(body, job, OUT / f"{job}.flac")
+        if lrc:
+            res["lrc"] = lrc
+    except Exception as e:
+        log("lyrics sync for", job, "skipped:", e)
+    return res
+
+
+def sync_lyrics(body: dict, job: str, audio: pathlib.Path) -> dict | None:
+    """Line-level LRC for a finished render (CPU only, runs after the GPU is released)."""
+    lyrics = (body.get("lyrics") or "").strip()
+    spec = ((body.get("meta") or {}).get("spec") or {})
+    if not lyrics or spec.get("instrumental") or not audio.exists():
+        return None
+    if not (LRC_PY.exists() and LRC_SCRIPT.exists()):
+        return None
+    lyr = OUT / f"{job}.lyr.txt"
+    out = OUT / f"{job}.lrc"
+    lyr.write_text(lyrics)
+    try:
+        r = run(["nice", "-n", "10", str(LRC_PY), str(LRC_SCRIPT), "align", "--audio", str(audio),
+                 "--lyrics-file", str(lyr), "--title", str(spec.get("title") or ""),
+                 "--artist", str((body.get("meta") or {}).get("user") or ""), "--out", str(out)],
+                timeout=LRC_TIMEOUT)
+    finally:
+        lyr.unlink(missing_ok=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"radio_lrc exited {r.returncode}: {(r.stderr or '')[-400:]}")
+    info = json.loads(r.stdout.strip().splitlines()[-1])
+    if not info.get("lrc"):
+        return None
+    log(f"lyrics synced {job}: {info.get('aligner')} coverage {info.get('coverage')} in {info.get('seconds')}s")
+    return {"file": f"/files/{job}.lrc", "text": info["lrc"], "aligner": info.get("aligner"),
+            "coverage": info.get("coverage"), "seconds": info.get("seconds")}
+
+
+def _generate(body: dict, job: str | None = None) -> dict:
+    check_body(body)
+    caption = (body.get("caption") or "").strip()
+    lyrics = (body.get("lyrics") or "").strip()
+    job = job or uuid.uuid4().hex
+    out = OUT / f"{job}.flac"
+    if not job_is_async(job) and contended() and not gpu_lock.locked():
+        raise Busy(f"GPU in use by something else ({foreign_gpu_mib()} MiB)")
+    with gpu_lock:
+        state["last_use"] = time.time()
+        ensure_ace()
+        state["phase"] = "generating"
+        cmd = [ACE, "run", caption[:3000], "--json", "--quiet", "-o", str(out)]
+        lyr_file = None
+        if lyrics:
+            lyr_file = OUT / f"{job}.txt"
+            lyr_file.write_text(lyrics[: max(0, 4000 - len(caption))])
+            cmd += ["--lyrics-file", str(lyr_file)]
+        if body.get("duration"):
+            cmd += ["--duration", str(int(body["duration"]))]
+        if body.get("seed") is not None:
+            cmd += ["--seed", str(int(body["seed"]))]
+        t = time.time()
+        log("generate", job, caption[:80])
+        try:
+            r = run(cmd, timeout=1800)
+        finally:
+            if lyr_file:
+                lyr_file.unlink(missing_ok=True)
+            state["last_use"] = time.time()
+            state["phase"] = "idle"
+        took = time.time() - t
+        if r.returncode != 0 or not out.exists():
+            # leave the card clean (and Inkling back) instead of a half-loaded ACE
+            try:
+                unload_ace()
+            except Exception:
+                pass
+            raise RuntimeError(f"acemusic exited {r.returncode}: {(r.stderr or r.stdout)[-1200:]}")
+        info = parse_json(r.stdout)
+        secs = float(info.get("seconds") or 0)
+        state["jobs_done"] += 1
+        state["last_rtf"] = round(took / secs, 3) if secs else None
+        log(f"done {job} {secs:.0f}s audio in {took:.0f}s")
+        res = {"job": job, "node": NODE, "file": f"/files/{job}.flac", "gen_seconds": round(took, 1),
+               "title": info.get("title"), "seconds": secs, "plan": info.get("plan"),
+               "seed": info.get("seed"), "ace_id": info.get("id")}
+        a = body.get("art") or {}
+        if a.get("prompt") and art_ready():   # best effort: the song never waits on, or fails for, its cover
+            try:
+                res["cover"] = render_art(a["prompt"], int(a.get("seed") or 0), OUT / f"{job}.png", job)
+            except Exception as e:
+                log("art for", job, "skipped:", e)
+            finally:
+                state["last_use"] = time.time()
+                state["phase"] = "idle"
+        return res
+
+
+def job_is_async(job: str) -> bool:
+    with jobs_lock:
+        return job in JOBS
+
+
+def parse_json(text: str) -> dict:
+    text = text.strip()
+    for cand in (text, text[text.find("{"):] if "{" in text else ""):
+        try:
+            v = json.loads(cand)
+            if isinstance(v, dict):
+                return v
+        except Exception:
+            pass
+    for line in reversed(text.splitlines()):
+        try:
+            return json.loads(line)
+        except Exception:
+            continue
+    log("could not parse acemusic json:", text[-300:])
+    return {}
+
+
+def compose(body: dict) -> dict:
+    global sync_waiters
+    if not SHARED:
+        raise LookupError("this node has no LLM")
+    with jobs_lock:
+        sync_waiters += 1
+    try:
+        return _compose(body)
+    finally:
+        with jobs_lock:
+            sync_waiters -= 1
+
+
+def _compose(body: dict) -> dict:
+    with gpu_lock:
+        state["last_use"] = time.time()
+        if ace_loaded():
+            unload_ace()
+        start_inkling()
+        state["phase"] = "composing"
+        try:
+            end = time.monotonic() + 120
+            while True:
+                try:
+                    urllib.request.urlopen(LLM_URL + "/v1/models", timeout=5).read()
+                    break
+                except Exception:
+                    if time.monotonic() > end:
+                        raise RuntimeError("LLM did not come up")
+                    time.sleep(2)
+            payload = {k: v for k, v in body.items() if k in
+                       ("messages", "temperature", "max_tokens", "top_p", "response_format")}
+            payload.setdefault("temperature", 0.9)
+            payload.setdefault("max_tokens", 2500)
+            payload["stream"] = False
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+            if LLM_MODEL:
+                payload["model"] = LLM_MODEL
+            req = urllib.request.Request(LLM_URL + "/v1/chat/completions", data=json.dumps(payload).encode(),
+                                         headers={"Content-Type": "application/json"})
+            t = time.time()
+            res = json.loads(urllib.request.urlopen(req, timeout=600).read())
+            res["compose_seconds"] = round(time.time() - t, 1)
+            return res
+        finally:
+            state["last_use"] = time.time()
+            state["phase"] = "idle"
+
+
+def health() -> dict:
+    h = {"node": NODE, "version": VERSION, "shared_gpu": SHARED, "phase": state["phase"],
+         "busy": gpu_lock.locked(), "ace_loaded": ace_loaded(), "gpu": gpu_mem(),
+         "foreign_mib": foreign_gpu_mib(), "contended": contended(),
+         "jobs_done": state["jobs_done"], "last_rtf": state["last_rtf"], "last_error": state["last_error"],
+         "art": art_ready(),
+         "idle_seconds": round(time.time() - state["last_use"]) if state["last_use"] else None}
+    if SHARED:
+        st = unit_state()
+        h["llm"] = {"unit": st, "external_client": st == "active" and not gpu_lock.locked() and llm_clients()}
+    return h
+
+
+def idle_loop():
+    while True:
+        time.sleep(10)
+        try:
+            for f in OUT.glob("*"):
+                if time.time() - f.stat().st_mtime > 6 * 3600:
+                    f.unlink(missing_ok=True)
+            with jobs_lock:
+                for k in [k for k, v in JOBS.items() if v.get("finished") and time.time() - v["finished"] > 6 * 3600]:
+                    JOBS.pop(k, None)
+            if gpu_lock.locked():
+                continue
+            if ace_loaded() and contended():
+                with gpu_lock:
+                    log("someone else needs the GPU: releasing")
+                    unload_ace()
+                continue
+            if not state["last_use"]:
+                continue
+            if time.time() - state["last_use"] > IDLE_UNLOAD and (ace_loaded() or (SHARED and unit_state() == "inactive")):
+                with gpu_lock:
+                    log("idle: releasing GPU")
+                    unload_ace()
+        except Exception as e:  # never let the janitor die
+            log("idle loop error", e)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "radio-worker/" + VERSION
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, obj=None, body=None, ctype="application/json"):
+        data = body if body is not None else json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            log("client went away before the reply")
+
+    def _authed(self):
+        if TOKEN and self.headers.get("Authorization") != f"Bearer {TOKEN}":
+            self._send(401, {"error": "unauthorized"})
+            return False
+        return True
+
+    def _file(self):
+        name = self.path.rsplit("/", 1)[-1]
+        if not name.endswith((".flac", ".png", ".lrc")) or "/" in name or ".." in name:
+            return None
+        p = OUT / name
+        return p if p.exists() else None
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self._send(200, health())
+        if not self._authed():
+            return
+        if self.path == "/jobs":
+            return self._send(200, {"jobs": list_jobs()})
+        if self.path.startswith("/jobs/"):
+            rec = job_info(self.path.rsplit("/", 1)[-1])
+            return self._send(200, rec) if rec else self._send(404, {"error": "no such job"})
+        if self.path.startswith("/files/"):
+            p = self._file()
+            if not p:
+                return self._send(404, {"error": "no such file"})
+            return self._send(200, body=p.read_bytes(), ctype={".png": "image/png", ".lrc": "text/plain; charset=utf-8"}.get(p.suffix, "audio/flac"))
+        self._send(404, {"error": "not found"})
+
+    def do_DELETE(self):
+        if not self._authed():
+            return
+        p = self._file()
+        if p:
+            p.unlink(missing_ok=True)
+            if p.suffix == ".flac":   # the song is collected: forget the job (a cover alone keeps it)
+                (OUT / (p.stem + ".json")).unlink(missing_ok=True)
+                (OUT / (p.stem + ".lrc")).unlink(missing_ok=True)   # its text also rode along in the job result
+                with jobs_lock:
+                    JOBS.pop(p.stem, None)
+        self._send(200, {"ok": True})
+
+    def do_POST(self):
+        if not self._authed():
+            return
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            if self.path == "/generate":
+                if SHARED and gpu_lock.locked() and body.get("nowait"):
+                    raise Busy("node busy")
+                if body.get("async"):
+                    return self._send(202, submit(body))
+                return self._send(200, generate(body))
+            if self.path == "/compose":
+                return self._send(200, compose(body))
+            if self.path == "/art":
+                return self._send(200, art(body))
+            if self.path == "/release":
+                with gpu_lock:
+                    unload_ace()
+                return self._send(200, {"ok": True})
+            self._send(404, {"error": "not found"})
+        except Busy as e:
+            self._send(409, {"error": str(e)})
+        except LookupError as e:
+            self._send(404, {"error": str(e)})
+        except ValueError as e:
+            self._send(400, {"error": str(e)})
+        except Exception as e:
+            state["last_error"] = f"{time.strftime('%H:%M:%S')} {e}"[:600]
+            log("error", e)
+            self._send(500, {"error": str(e)[:1500]})
+
+
+def main():
+    log(f"radio-worker {VERSION} node={NODE} shared={SHARED} port={PORT}")
+    if SHARED and not ace_loaded() and unit_state() == "inactive":
+        state["last_use"] = time.time()   # we may have stopped Inkling before a restart: let the idle loop give it back
+    threading.Thread(target=idle_loop, daemon=True).start()
+    ThreadingHTTPServer.daemon_threads = True
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

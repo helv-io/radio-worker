@@ -1,0 +1,5 @@
+# Lyrics aligner venv (~/.local/opt/radio-worker/aligner-venv, Python 3.11 via uv).
+# Direct deps used by radio_lrc.py; versions are what is installed on Supremacy.
+faster-whisper==1.2.1
+aeneas==1.7.3.0
+mutagen==1.48.1

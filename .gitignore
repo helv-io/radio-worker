@@ -1,0 +1,19 @@
+# secrets
+radio-worker.env
+*.env
+!radio-worker.env.example
+.env*
+
+# backups kept on the host
+*.bak
+*.bak-*
+
+# runtime
+__pycache__/
+*.pyc
+aligner-venv/
+models/
+*.flac
+*.mp3
+*.lrc
+*.log
