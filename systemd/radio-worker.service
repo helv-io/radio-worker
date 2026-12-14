@@ -1,0 +1,20 @@
+[Unit]
+Description=radio.helv.io GPU worker (Qwen via radio-llm container + ACE Music on the RTX 5070 Ti)
+After=docker.service
+
+[Service]
+EnvironmentFile=%h/.config/radio-worker.env
+Environment=RADIO_NODE=gpu-host
+Environment=RADIO_GPU_MODE=shared
+Environment=RADIO_ACE_PRECISION=int8
+Environment=RADIO_LLM_MODEL=qwen3.6-35b-a3b-uncensored
+Environment=RADIO_LLM_CONTAINER=radio-llm
+Environment=RADIO_LLM_URL=http://127.0.0.1:8090
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/.local/opt/radio-worker/radio_worker.py
+Restart=always
+RestartSec=5
+KillMode=process
+
+[Install]
+WantedBy=default.target
