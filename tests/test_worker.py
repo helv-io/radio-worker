@@ -31,8 +31,8 @@ fake_ml.idle_tick = lambda: None
 
 def _paint(prompt, seed, out, size=None, steps=None):
     out.write_bytes(b"\x89PNG" + b"0" * 2000)
-    return {"seconds": 0.1, "backend": "gpu+model-offload", "seed": seed, "prompt": prompt, "size": 512,
-            "steps": 1, "engine": "SDXL-Turbo fp16 (diffusers)"}
+    return {"seconds": 0.1, "backend": "gpu+model-offload", "seed": seed, "prompt": prompt, "size": size or 512,
+            "steps": steps or 1, "engine": "SDXL-Turbo fp16 (diffusers)"}
 
 
 fake_ml.paint = _paint
@@ -122,6 +122,14 @@ class WorkerProtocol(unittest.TestCase):
         self.assertTrue(png.startswith(b"\x89PNG"))
         self.assertEqual(self.call("DELETE", r["file"])[0], 200)
         self.assertEqual(self.call("POST", "/art", {"prompt": ""})[0], 400)
+        # the orchestrator's dials: size (a multiple of 64, 256-1024) and steps (1-12) per request; nothing asked = the engine's own
+        self.assertEqual((r["size"], r["steps"]), (512, 1))
+        code, r = self.call("POST", "/art", {"prompt": "a lighthouse", "seed": 1, "size": 500, "steps": 99})
+        self.assertEqual((code, r["size"], r["steps"]), (200, 512, 12))
+        code, r = self.call("POST", "/art", {"prompt": "a lighthouse", "seed": 1, "size": 5000, "steps": "x"})
+        self.assertEqual(code, 400)
+        self.assertEqual(w.art_dim(None, 768), 768)
+        self.assertEqual((w.art_dim(100, 768), w.art_dim(5000, 768), w.art_dim("junk", 768)), (256, 1024, 768))
 
     def test_align(self):
         audio = base64.b64encode(b"fLaC" + b"\0" * 4000).decode()
