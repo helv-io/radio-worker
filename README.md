@@ -56,7 +56,7 @@ advertise them.
 | --- | --- | --- |
 | `RADIO_WORKER_CAPABILITIES` | *(v1.6 set, above)* | Comma list of `compose,render_audio,render_art,align_lyrics,embed`. Unknown names are ignored. |
 | `RADIO_WORKER_TOKEN` | | Bearer token (letters, numbers, dashes). Secret: env file / Komodo environment only. |
-| `RADIO_NODE` | hostname | Name reported to the orchestrator. |
+| `RADIO_NODE` | `node` | Name reported to the orchestrator, which the station UI shows. Set it on the host (env file or stack env). |
 | `RADIO_WORKER_PORT` | `8765` | |
 | `RADIO_WARM` | `0` | `1` loads this worker's torch/whisper models at start. |
 | `RADIO_GPU_MODE` | `dedicated` | `shared` = LLM and ACE take turns on one GPU (GPU-host). |
