@@ -36,7 +36,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOME = pathlib.Path.home()
-NODE = os.environ.get("RADIO_NODE") or socket.gethostname()
+NODE = os.environ.get("RADIO_NODE", "").strip() or "node"   # display name; set RADIO_NODE on the host
 SHARED = os.environ.get("RADIO_GPU_MODE", "dedicated") == "shared"
 TOKEN = os.environ.get("RADIO_WORKER_TOKEN", "")
 PORT = int(os.environ.get("RADIO_WORKER_PORT", "8765"))
