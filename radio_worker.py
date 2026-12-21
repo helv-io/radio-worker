@@ -89,6 +89,16 @@ MAX_BODY = int(os.environ.get("RADIO_MAX_BODY_MIB", "200")) * 1024 * 1024
 # free (next to ACE, or after stopping Inkling exactly like ACE does), else on the CPU (~40 s).
 SD_CLI = os.environ.get("RADIO_SD_CLI", str(HOME / ".local/opt/sdcpp/sd-cli"))
 ART_MODEL = os.environ.get("RADIO_ART_MODEL", str(HOME / "models/sdxl-turbo/sdxl_turbo_q8_0.gguf"))
+# Split-component models (Z-Image-Turbo, FLUX.2/3, etc.): when RADIO_ART_DIFFUSION_MODEL is set, sd-cli uses
+# --diffusion-model (plus optional --vae and --llm) instead of a single -m checkpoint.
+ART_DIFFUSION_MODEL = os.environ.get("RADIO_ART_DIFFUSION_MODEL", "").strip()
+ART_VAE = os.environ.get("RADIO_ART_VAE", "").strip()
+ART_LLM = os.environ.get("RADIO_ART_LLM", "").strip()
+ART_SAMPLER = os.environ.get("RADIO_ART_SAMPLER", "euler_a").strip() or "euler_a"
+ART_CFG = os.environ.get("RADIO_ART_CFG", "1").strip() or "1"
+ART_ATTN = os.environ.get("RADIO_ART_ATTN", "").strip()
+ART_LABEL = os.environ.get("RADIO_ART_LABEL", "").strip()
+ART_PREEMPT_ACE = os.environ.get("RADIO_ART_PREEMPT_ACE", "0").strip().lower() not in ("", "0", "no", "false")
 ART_SIZE = int(os.environ.get("RADIO_ART_SIZE", "768"))
 ART_STEPS = int(os.environ.get("RADIO_ART_STEPS", "4"))
 ART_GPU_MIB = int(os.environ.get("RADIO_ART_GPU_MIB", "4000"))      # free VRAM to render on the GPU (peak ~3.1 GB)
@@ -331,6 +341,51 @@ def ml():
     return radio_ml
 
 
+def art_engine_label() -> str:
+    if ART_LABEL:
+        return ART_LABEL
+    if ART_ENGINE == "diffusers":
+        return "SDXL-Turbo fp16 (diffusers)"
+    if ART_DIFFUSION_MODEL:
+        return f"{pathlib.Path(ART_DIFFUSION_MODEL).stem} (stable-diffusion.cpp)"
+    return "SDXL-Turbo q8_0 (stable-diffusion.cpp)"
+
+
+def _valid_png(path: pathlib.Path) -> bool:
+    try:
+        if not path.exists() or path.stat().st_size <= 1000:
+            return False
+        with path.open("rb") as f:
+            head = f.read(8)
+            f.seek(max(0, path.stat().st_size - 32))
+            tail = f.read(32)
+        return head == b"\x89PNG\r\n\x1a\n" and b"IEND" in tail
+    except OSError:
+        return False
+
+
+def sdcpp_argv(prompt: str, seed: int, out: pathlib.Path, size: int, steps: int, attempt: str) -> list[str]:
+    argv = [SD_CLI]
+    if ART_DIFFUSION_MODEL:
+        argv += ["--diffusion-model", ART_DIFFUSION_MODEL]
+        if ART_VAE:
+            argv += ["--vae", ART_VAE]
+        if ART_LLM:
+            argv += ["--llm", ART_LLM]
+    else:
+        argv += ["-m", ART_MODEL]
+    argv += ["-p", prompt, "--cfg-scale", ART_CFG, "--steps", str(steps),
+             "--sampling-method", ART_SAMPLER, "-W", str(size), "-H", str(size),
+             "-s", str(int(seed) & 0x7FFFFFFF), "-o", str(out)]
+    if attempt == "gpu":
+        if ART_ATTN:
+            argv += ["--attn-type", ART_ATTN]
+        argv += ["--vae-tiling"]
+    else:
+        argv += ["--backend", "cpu", "-t", str(ART_CPU_THREADS)]
+    return argv
+
+
 def art_ready() -> bool:
     if "render_art" not in CAPS:
         return False
@@ -339,7 +394,13 @@ def art_ready() -> bool:
             return ml().art_available()
         except Exception:
             return False
-    return os.path.exists(SD_CLI) and os.path.exists(ART_MODEL)
+    if not os.path.exists(SD_CLI):
+        return False
+    if ART_DIFFUSION_MODEL:
+        return (os.path.exists(ART_DIFFUSION_MODEL)
+                and (not ART_VAE or os.path.exists(ART_VAE))
+                and (not ART_LLM or os.path.exists(ART_LLM)))
+    return os.path.exists(ART_MODEL)
 
 
 def gpu_free_mib() -> int:
@@ -378,8 +439,8 @@ def render_art(prompt: str, seed: int, out: pathlib.Path, job: str | None = None
         return {"file": f"/files/{out.name}", **res}
     backend = "cpu"
     if not contended():
-        if ace_loaded() and gpu_free_mib() < ART_GPU_MIB and not others_waiting(job):
-            log("freeing ACE before the cover paint (nothing else queued)")
+        if ace_loaded() and gpu_free_mib() < ART_GPU_MIB and (ART_PREEMPT_ACE or not others_waiting(job)):
+            log("freeing ACE before the cover paint")
             unload_ace(restart_llm=False)   # Inkling stays down for the paint; the idle loop brings it back
         if gpu_free_mib() < ART_GPU_MIB and SHARED and not ace_loaded():
             try:
@@ -388,20 +449,21 @@ def render_art(prompt: str, seed: int, out: pathlib.Path, job: str | None = None
                 pass
         if gpu_free_mib() >= ART_GPU_MIB:
             backend = "gpu"
-    base = [SD_CLI, "-m", ART_MODEL, "-p", prompt, "--cfg-scale", "1", "--steps", str(steps),
-            "--sampling-method", "euler_a", "-W", str(size), "-H", str(size), "-s", str(int(seed) & 0x7FFFFFFF),
-            "-o", str(out)]
     for attempt in ([backend] if backend == "cpu" else ["gpu", "cpu"]):
-        argv = base + (["--vae-tiling"] if attempt == "gpu" else ["--backend", "cpu", "-t", str(ART_CPU_THREADS)])
+        argv = sdcpp_argv(prompt, seed, out, size, steps, attempt)
         out.unlink(missing_ok=True)
         state["phase"] = "painting"
         t = time.time()
         r = run(argv, timeout=600)
         took = round(time.time() - t, 1)
-        if r.returncode == 0 and out.exists() and out.stat().st_size > 1000:
-            log(f"art {out.name} on {attempt} in {took}s")
+        # Vulkan driver teardown on NVIDIA can SIGSEGV (-11/139) after writing the complete PNG; accept a valid PNG.
+        if (r.returncode == 0 or r.returncode in (-11, 139)) and _valid_png(out):
+            if r.returncode != 0:
+                log(f"art {out.name} on {attempt} saved valid PNG before exit {r.returncode} in {took}s")
+            else:
+                log(f"art {out.name} on {attempt} in {took}s")
             return {"file": f"/files/{out.name}", "seconds": took, "backend": attempt, "seed": int(seed),
-                    "prompt": prompt, "size": size, "steps": steps, "engine": "SDXL-Turbo q8_0 (stable-diffusion.cpp)"}
+                    "prompt": prompt, "size": size, "steps": steps, "engine": art_engine_label()}
         log(f"art on {attempt} failed ({r.returncode}):", (r.stderr or r.stdout)[-400:])
     raise RuntimeError("album art render failed")
 
@@ -621,8 +683,7 @@ def engines() -> dict:
     if "render_audio" in CAPS:
         out["render_audio"] = f"ACE Music ({PRECISION})"
     if "render_art" in CAPS:
-        out["render_art"] = ("SDXL-Turbo fp16 (diffusers)" if ART_ENGINE == "diffusers"
-                             else "SDXL-Turbo q8_0 (stable-diffusion.cpp)")
+        out["render_art"] = art_engine_label()
     if "align_lyrics" in CAPS:
         out["align_lyrics"] = "faster-whisper " + os.environ.get("RADIO_LRC_MODEL", "small.en") + " + Needleman-Wunsch"
     if "embed" in CAPS:

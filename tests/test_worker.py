@@ -145,5 +145,35 @@ class WorkerProtocol(unittest.TestCase):
         self.assertEqual(self.call("POST", "/align", {"lyrics": "", "audio_b64": audio})[0], 400)
 
 
+    def test_sdcpp_split_model_and_png_check(self):
+        orig = (w.ART_DIFFUSION_MODEL, w.ART_VAE, w.ART_LLM, w.ART_SAMPLER, w.ART_CFG, w.ART_ATTN, w.ART_LABEL)
+        try:
+            w.ART_DIFFUSION_MODEL = "/m/dit.gguf"
+            w.ART_VAE = "/m/ae.safetensors"
+            w.ART_LLM = "/m/qwen.gguf"
+            w.ART_SAMPLER = "euler"
+            w.ART_CFG = "1.0"
+            w.ART_ATTN = "off,diffusion=flash"
+            w.ART_LABEL = "Z-Image-Turbo Q8_0 (stable-diffusion.cpp)"
+            gpu_argv = w.sdcpp_argv("sunset", 42, pathlib.Path("/tmp/x.png"), 1024, 8, "gpu")
+            self.assertIn("--diffusion-model", gpu_argv)
+            self.assertIn("--vae", gpu_argv)
+            self.assertIn("--llm", gpu_argv)
+            self.assertIn("--attn-type", gpu_argv)
+            self.assertNotIn("-m", gpu_argv)
+            cpu_argv = w.sdcpp_argv("sunset", 42, pathlib.Path("/tmp/x.png"), 1024, 8, "cpu")
+            self.assertIn("--backend", cpu_argv)
+            self.assertNotIn("--attn-type", cpu_argv)
+            self.assertEqual(w.art_engine_label(), "Z-Image-Turbo Q8_0 (stable-diffusion.cpp)")
+            good = pathlib.Path(os.environ["RADIO_WORKER_OUT"]) / "good.png"
+            good.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 1200 + b"IEND\xaeB`\x82")
+            self.assertTrue(w._valid_png(good))
+            bad = pathlib.Path(os.environ["RADIO_WORKER_OUT"]) / "bad.png"
+            bad.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 1200)
+            self.assertFalse(w._valid_png(bad))
+        finally:
+            (w.ART_DIFFUSION_MODEL, w.ART_VAE, w.ART_LLM, w.ART_SAMPLER, w.ART_CFG, w.ART_ATTN, w.ART_LABEL) = orig
+
+
 if __name__ == "__main__":
     unittest.main()
