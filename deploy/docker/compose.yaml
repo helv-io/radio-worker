@@ -22,5 +22,7 @@ services:
       - RADIO_LRC_DEVICE=${RADIO_LRC_DEVICE:-cpu}
       - RADIO_LRC_THREADS=${RADIO_LRC_THREADS:-8}
       - RADIO_WARM=${RADIO_WARM:-1}
+      - HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
+      - HF_HUB_DISABLE_TELEMETRY=${HF_HUB_DISABLE_TELEMETRY:-1}
     volumes:
       - /docker/radio-worker:/models   # HF + whisper cache and sdxl-turbo/sdxl_turbo_q8_0.gguf; writable by uid 1000
