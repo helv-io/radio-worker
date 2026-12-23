@@ -1,6 +1,11 @@
-# Komodo stack "radio-worker" on docker-host (RTX 2080, 8 GB): the capability worker for align_lyrics, render_art, embed.
-# It joins the "web" network like the radio stack, so the orchestrator reaches it as http://radio-worker:8765.
-# No host port and no Traefik route: only the orchestrator talks to it, with the bearer token.
+# radio-worker container from the published image (never a locally built tag).
+# Default profile: split GPU worker for align_lyrics (CPU), render_art and embed.
+#   docker compose --env-file .env -f compose.yaml up -d
+# All-in-one GPU worker: set RADIO_WORKER_CAPABILITIES to every capability, point RADIO_LLM_URL at
+#   compose.llm.yaml, install ACE Music on the host, and keep one NVIDIA GPU visible.
+# CPU-only aligner: RADIO_WORKER_CAPABILITIES=align_lyrics, RADIO_LRC_DEVICE=cpu, and drop runtime: nvidia.
+# Join the orchestrator network (here named "web") so it can reach http://radio-worker:8765.
+# No host port and no reverse-proxy route: only the orchestrator talks to the worker, with the bearer token.
 services:
   radio-worker:
     container_name: radio-worker
@@ -12,17 +17,39 @@ services:
       - TZ=America/New_York
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics   # graphics: Vulkan for stable-diffusion.cpp
-      - RADIO_NODE=docker-host
+      - RADIO_NODE=${RADIO_NODE:-docker-host}
       - RADIO_WORKER_CAPABILITIES=${RADIO_WORKER_CAPABILITIES:-align_lyrics,render_art,embed}
       - RADIO_WORKER_TOKEN=${RADIO_WORKER_TOKEN}
-      - RADIO_ART_ENGINE=${RADIO_ART_ENGINE:-sdcpp}
-      - RADIO_ART_SIZE=${RADIO_ART_SIZE:-768}
-      - RADIO_ART_STEPS=${RADIO_ART_STEPS:-4}
-      - RADIO_ART_OFFLOAD=${RADIO_ART_OFFLOAD:-model}
-      - RADIO_LRC_DEVICE=${RADIO_LRC_DEVICE:-cpu}
-      - RADIO_LRC_THREADS=${RADIO_LRC_THREADS:-8}
       - RADIO_WARM=${RADIO_WARM:-1}
       - HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
       - HF_HUB_DISABLE_TELEMETRY=${HF_HUB_DISABLE_TELEMETRY:-1}
+
+      # align_lyrics
+      - RADIO_LRC_INPROCESS=1
+      - RADIO_LRC_MODEL=${RADIO_LRC_MODEL:-small}
+      - RADIO_LRC_DEVICE=${RADIO_LRC_DEVICE:-cpu}
+      - RADIO_LRC_COMPUTE=${RADIO_LRC_COMPUTE:-int8}
+      - RADIO_LRC_THREADS=${RADIO_LRC_THREADS:-8}
+
+      # embed
+      - RADIO_EMBED_MODEL=${RADIO_EMBED_MODEL:-BAAI/bge-small-en-v1.5}
+      - RADIO_EMBED_DEVICE=${RADIO_EMBED_DEVICE:-auto}
+
+      # render_art
+      - RADIO_ART_ENGINE=${RADIO_ART_ENGINE:-sdcpp}
+      - RADIO_ART_MODEL=${RADIO_ART_MODEL:-/models/sdxl-turbo/sdxl_turbo_q8_0.gguf}
+      - RADIO_ART_SIZE=${RADIO_ART_SIZE:-768}
+      - RADIO_ART_STEPS=${RADIO_ART_STEPS:-4}
+      - RADIO_ART_HF_MODEL=${RADIO_ART_HF_MODEL:-stabilityai/sdxl-turbo}
+      - RADIO_ART_HF_VAE=${RADIO_ART_HF_VAE:-madebyollin/sdxl-vae-fp16-fix}
+      - RADIO_ART_OFFLOAD=${RADIO_ART_OFFLOAD:-model}
+      - RADIO_ART_DIFFUSION_MODEL=${RADIO_ART_DIFFUSION_MODEL:-}
+      - RADIO_ART_VAE=${RADIO_ART_VAE:-}
+      - RADIO_ART_LLM=${RADIO_ART_LLM:-}
+
+      # compose / render_audio (used when those capabilities are enabled)
+      - RADIO_LLM_URL=${RADIO_LLM_URL:-http://127.0.0.1:8090}
+      - RADIO_LLM_MODEL=${RADIO_LLM_MODEL:-qwen3.5-9b}
+      - RADIO_ACE_PRECISION=${RADIO_ACE_PRECISION:-int8}
     volumes:
-      - /docker/radio-worker:/models   # HF + whisper cache and sdxl-turbo/sdxl_turbo_q8_0.gguf; writable by uid 1000
+      - /docker/radio-worker:/models   # HF + whisper cache and art weights; writable by uid 1000

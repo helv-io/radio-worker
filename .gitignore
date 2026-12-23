@@ -5,6 +5,7 @@ radio-worker.env
 !radio-worker.env.example
 !.env.example
 !**/.env.example
+!**/.env.llm.example
 
 # backups kept on the host
 *.bak

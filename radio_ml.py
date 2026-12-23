@@ -1,7 +1,7 @@
 """Torch-backed capabilities for radio-worker: SDXL-Turbo cover art through diffusers, and bge-small embeddings.
 
 Imported only by a worker that provides render_art with RADIO_ART_ENGINE=diffusers, or embed. Built for an 8 GB
-Turing card (docker-host's RTX 2080): fp16 everywhere (Turing has no bf16/FP8), the fp16-safe SDXL VAE, and CPU offload
+8 GB Turing-class card: fp16 everywhere (Turing has no bf16/FP8), the fp16-safe SDXL VAE, and CPU offload
 so SDXL-Turbo fits next to anything else on the card. Without CUDA it runs on the CPU in fp32.
 """
 from __future__ import annotations
