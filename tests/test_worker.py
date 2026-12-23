@@ -42,14 +42,27 @@ sys.modules["radio_ml"] = fake_ml
 import radio_lrc  # noqa: E402
 import radio_worker as w  # noqa: E402
 
-radio_lrc.align = lambda audio, lyrics, duration=None: {
-    "lines": [(1.0, "hello there"), (3.5, "goodbye")], "aligner": "fake", "coverage": 1.0, "seconds": 0.0, "duration": 10.0}
+_align_calls = []
+_real_align = radio_lrc.align
+
+
+def _fake_align(audio, lyrics, duration=None, language=None):
+    _align_calls.append({"language": language, "lyrics": lyrics})
+    if any("\u4e00" <= ch <= "\u9fff" for ch in lyrics):
+        lines = [(1.0, "月亮代表我的心"), (3.5, "你问我爱你有多深")]
+    elif "coração" in lyrics or "coracao" in lyrics:
+        lines = [(1.0, "meu coração dispara"), (3.5, "não há mais nada")]
+    else:
+        lines = [(1.0, "hello there"), (3.5, "goodbye")]
+    return {"lines": lines, "aligner": "fake", "coverage": 1.0, "seconds": 0.0, "duration": 10.0,
+            "language": radio_lrc.normalize_language(language)}
 
 
 class WorkerProtocol(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from http.server import ThreadingHTTPServer
+        radio_lrc.align = _fake_align
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), w.Handler)
         cls.base = f"http://127.0.0.1:{cls.srv.server_address[1]}"
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
@@ -57,6 +70,7 @@ class WorkerProtocol(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
+        radio_lrc.align = _real_align
 
     def call(self, method, path, body=None, token="test-token-123"):
         data = json.dumps(body).encode() if body is not None else None
@@ -143,6 +157,30 @@ class WorkerProtocol(unittest.TestCase):
         self.assertEqual(list(pathlib.Path(os.environ["RADIO_WORKER_OUT"]).glob("align-*")), [])
         self.assertEqual(self.call("POST", "/align", {"lyrics": "x", "audio_b64": "!!"})[0], 400)
         self.assertEqual(self.call("POST", "/align", {"lyrics": "", "audio_b64": audio})[0], 400)
+        # omitted language stays backward compatible (auto-detect: the fake sees None)
+        self.assertIsNone(_align_calls[-1]["language"])
+
+    def test_align_optional_language(self):
+        audio = base64.b64encode(b"fLaC" + b"\0" * 4000).decode()
+        _align_calls.clear()
+        code, r = self.call("POST", "/align", {"lyrics": "meu coração dispara\nnão há mais nada",
+                                               "audio_b64": audio, "language": "pt-BR", "title": "BR"})
+        self.assertEqual(code, 200, r)
+        self.assertEqual(_align_calls[-1]["language"], "pt-BR")
+        self.assertIn("meu coração dispara", r["text"])
+        self.assertIn("[ti:BR]", r["text"])
+        code, r = self.call("POST", "/align", {"lyrics": "月亮代表我的心\n你问我爱你有多深",
+                                               "audio_b64": audio, "language": "zh-CN"})
+        self.assertEqual(code, 200, r)
+        self.assertEqual(_align_calls[-1]["language"], "zh-CN")
+        self.assertIn("月亮代表我的心", r["text"])
+        for lang in (None, "", "Spanish", "it"):
+            body = {"lyrics": "hola\nmundo", "audio_b64": audio}
+            if lang is not None:
+                body["language"] = lang
+            code, r = self.call("POST", "/align", body)
+            self.assertEqual(code, 200, r)
+            self.assertEqual(_align_calls[-1]["language"], lang)
 
 
     def test_sdcpp_split_model_and_png_check(self):

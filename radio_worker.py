@@ -5,7 +5,7 @@ A worker provides some of a fixed set of capabilities, chosen by RADIO_WORKER_CA
   compose       Maestro's LLM (llama.cpp container the worker starts/stops)       POST /compose
   render_audio  ACE Music                                                      POST /generate
   render_art    SDXL-Turbo cover art (stable-diffusion.cpp or diffusers)       POST /art
-  align_lyrics  faster-whisper small.en + Needleman-Wunsch LRC alignment       POST /align
+  align_lyrics  faster-whisper small + Needleman-Wunsch LRC alignment         POST /align
   embed         bge-small text embeddings for taste similarity                 POST /embed
 GET /capabilities (and /health) advertise the set, the host and the GPU. A worker loads only the models for
 the capabilities it provides, so any stage can move to any host by changing env only.
@@ -56,7 +56,7 @@ ACE_PORT = 23765
 # means the GPU is not free: the node reports itself busy and gives the card back.
 FOREIGN_LIMIT = int(os.environ.get("RADIO_FOREIGN_GPU_MIB", "1000"))
 OURS = ("acemusic", "llama-server", "VLLM", "EngineCore", "sd-cli")
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 PROTOCOL = 1                  # capability-worker protocol version reported by /capabilities
 HOST = socket.gethostname()
 KNOWN_CAPS = ("compose", "render_audio", "render_art", "align_lyrics", "embed")
@@ -585,11 +585,15 @@ def sync_lyrics(body: dict, job: str, audio: pathlib.Path) -> dict | None:
     spec = ((body.get("meta") or {}).get("spec") or {})
     if not lyrics or spec.get("instrumental") or not audio.exists():
         return None
-    return align_audio(audio, lyrics, str(spec.get("title") or ""), str((body.get("meta") or {}).get("user") or ""), job)
+    language = body.get("language") or spec.get("language")
+    return align_audio(audio, lyrics, str(spec.get("title") or ""), str((body.get("meta") or {}).get("user") or ""),
+                       job, language)
 
 
-def align_audio(audio: pathlib.Path, lyrics: str, title: str, artist: str, job: str) -> dict | None:
-    """faster-whisper + Needleman-Wunsch LRC for one audio file. None when there is nothing to time."""
+def align_audio(audio: pathlib.Path, lyrics: str, title: str, artist: str, job: str,
+                language: str | None = None) -> dict | None:
+    """faster-whisper + Needleman-Wunsch LRC for one audio file. None when there is nothing to time.
+    language is optional (ISO-639-1 or a name/regional tag); omitted/empty lets Whisper auto-detect."""
     if not aligner_ready():
         return None
     out = OUT / f"{job}.lrc"
@@ -598,20 +602,22 @@ def align_audio(audio: pathlib.Path, lyrics: str, title: str, artist: str, job: 
         with align_lock:   # one whisper model, one song at a time
             state["phase"] = "aligning"
             try:
-                a = radio_lrc.align(str(audio), lyrics)
+                a = radio_lrc.align(str(audio), lyrics, language=language)
             finally:
                 state["phase"] = "idle"
         lrc = radio_lrc.lrc_text(a["lines"], title, artist, "", a.get("duration")) if a["lines"] else ""
         if lrc:
-            out.write_text(lrc)
+            out.write_text(lrc, encoding="utf-8")
         info = {**{k: v for k, v in a.items() if k != "lines"}, "lrc": lrc}
     else:
         lyr = OUT / f"{job}.lyr.txt"
-        lyr.write_text(lyrics)
+        lyr.write_text(lyrics, encoding="utf-8")
+        cmd = ["nice", "-n", "10", str(LRC_PY), str(LRC_SCRIPT), "align", "--audio", str(audio),
+               "--lyrics-file", str(lyr), "--title", title, "--artist", artist, "--out", str(out)]
+        if language:
+            cmd += ["--language", str(language)]
         try:
-            r = run(["nice", "-n", "10", str(LRC_PY), str(LRC_SCRIPT), "align", "--audio", str(audio),
-                     "--lyrics-file", str(lyr), "--title", title, "--artist", artist, "--out", str(out)],
-                    timeout=LRC_TIMEOUT)
+            r = run(cmd, timeout=LRC_TIMEOUT)
         finally:
             lyr.unlink(missing_ok=True)
         if r.returncode != 0:
@@ -628,7 +634,8 @@ ALIGN_FORMATS = ("flac", "mp3", "wav", "ogg")
 
 
 def align(body: dict) -> dict:
-    """POST /align {lyrics, audio_b64, format?, title?, artist?} -> {text, aligner, coverage, seconds, node}.
+    """POST /align {lyrics, audio_b64, format?, title?, artist?, language?} -> {text, aligner, coverage, seconds, node}.
+    language is optional (ISO-639-1 such as en/pt/es/it/zh, a name, or a regional tag); omitted/null/"" auto-detects.
     The LRC comes back inline; nothing is kept on the worker."""
     if "align_lyrics" not in CAPS:
         raise LookupError("capability align_lyrics is not provided by this worker")
@@ -650,7 +657,8 @@ def align(body: dict) -> dict:
     t = time.time()
     try:
         state["last_use"] = time.time()
-        res = align_audio(audio, lyrics, str(body.get("title") or ""), str(body.get("artist") or ""), job)
+        res = align_audio(audio, lyrics, str(body.get("title") or ""), str(body.get("artist") or ""), job,
+                          body.get("language"))
     finally:
         audio.unlink(missing_ok=True)
         (OUT / f"{job}.lrc").unlink(missing_ok=True)
@@ -685,7 +693,7 @@ def engines() -> dict:
     if "render_art" in CAPS:
         out["render_art"] = art_engine_label()
     if "align_lyrics" in CAPS:
-        out["align_lyrics"] = "faster-whisper " + os.environ.get("RADIO_LRC_MODEL", "small.en") + " + Needleman-Wunsch"
+        out["align_lyrics"] = "faster-whisper " + os.environ.get("RADIO_LRC_MODEL", "small") + " + Needleman-Wunsch"
     if "embed" in CAPS:
         out["embed"] = os.environ.get("RADIO_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
     return out
