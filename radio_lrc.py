@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import argparse, datetime, difflib, json, os, re, shutil, subprocess, sys, tempfile, time, unicodedata
 
-VERSION = "1.1.1"
-WHISPER_MODEL = os.environ.get("RADIO_LRC_MODEL", "small.en")
+VERSION = "1.2.0"
+WHISPER_MODEL = os.environ.get("RADIO_LRC_MODEL", "small")
 MODEL_DIR = os.environ.get("RADIO_LRC_MODEL_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "models"))
 THREADS = int(os.environ.get("RADIO_LRC_THREADS", "12"))
 # cpu (default, int8) or cuda (float16). cuda needs CTranslate2's CUDA 12 cuBLAS/cuDNN 9 libraries; when it cannot
@@ -28,6 +28,81 @@ MIN_COVERAGE = 0.35
 RETRY_BELOW = 0.8
 GAP_BLANK = 6.0          # seconds of no singing after a line -> blank LRC line clears the highlight
 SECTION = re.compile(r"^\s*[\[(].*[\])]\s*$")
+# CJK Unified Ideographs (+ Ext A), compatibility ideographs, kana, hangul: no whitespace word boundaries.
+_CJK_RANGES = (
+    (0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF),
+    (0x3040, 0x30FF), (0xAC00, 0xD7AF),
+)
+_APOSTROPHE = dict.fromkeys(map(ord, "'’ʼ`´"), None)
+# ISO 639-1 (and a few aliases) -> Whisper language, aeneas ISO 639-3, ID3 ISO 639-2.
+_LANG_ALIAS = {
+    "en": "en", "eng": "en", "english": "en",
+    "pt": "pt", "por": "pt", "portuguese": "pt", "portugues": "pt", "português": "pt",
+    "es": "es", "spa": "es", "spanish": "es", "espanol": "es", "español": "es", "castilian": "es",
+    "it": "it", "ita": "it", "italian": "it", "italiano": "it",
+    "zh": "zh", "zho": "zh", "chi": "zh", "cmn": "zh", "chinese": "zh", "mandarin": "zh",
+    "yue": "zh", "cantonese": "zh",
+    "fr": "fr", "fra": "fr", "fre": "fr", "french": "fr", "francais": "fr", "français": "fr",
+    "de": "de", "deu": "de", "ger": "de", "german": "de", "deutsch": "de",
+    "ja": "ja", "jpn": "ja", "japanese": "ja",
+    "ko": "ko", "kor": "ko", "korean": "ko",
+}
+_AENEAS_LANG = {"en": "eng", "pt": "por", "es": "spa", "it": "ita", "zh": "cmn",
+                "fr": "fra", "de": "deu", "ja": "jpn", "ko": "kor"}
+_ID3_LANG = {"en": "eng", "pt": "por", "es": "spa", "it": "ita", "zh": "zho",
+             "fr": "fra", "de": "deu", "ja": "jpn", "ko": "kor"}
+_AUTO_LANG = {"", "auto", "detect", "none", "null", "und", "unknown"}
+
+
+# ---------------------------------------------------------------- language
+def normalize_language(lang) -> str | None:
+    """ISO-639-1 code, or None for auto-detect. Accepts names, ISO-639-3, and regional tags (pt-BR, zh-CN)."""
+    if lang is None:
+        return None
+    s = str(lang).strip().lower().replace("_", "-")
+    if s in _AUTO_LANG:
+        return None
+    if s in _LANG_ALIAS:
+        return _LANG_ALIAS[s]
+    primary = s.split("-", 1)[0]
+    if primary in _LANG_ALIAS:
+        return _LANG_ALIAS[primary]
+    if len(primary) == 2 and primary.isalpha():
+        return primary
+    return None
+
+
+def aeneas_language(lang, lyrics: str = "") -> str:
+    """aeneas/eSpeak-ng task_language (ISO 639-3). Unknown codes fall back to eng."""
+    code = normalize_language(lang) or language_from_lyrics(lyrics)
+    return _AENEAS_LANG.get(code or "", "eng")
+
+
+def id3_language(lang) -> str:
+    code = normalize_language(lang)
+    return _ID3_LANG.get(code or "", "eng")
+
+
+def language_from_lyrics(lyrics: str) -> str | None:
+    """Cheap script hint when the caller left language unset: CJK-heavy lyrics -> zh."""
+    cjk = letters = 0
+    for ch in lyrics or "":
+        if _is_cjk(ch):
+            cjk += 1
+        elif ch.isalpha():
+            letters += 1
+    if cjk >= 4 and cjk >= max(1, letters) * 0.3:
+        return "zh"
+    return None
+
+
+def _is_cjk(ch: str) -> bool:
+    o = ord(ch)
+    return any(a <= o <= b for a, b in _CJK_RANGES)
+
+
+def _is_cjk_token(s: str) -> bool:
+    return bool(s) and all(_is_cjk(c) for c in s)
 
 
 # ---------------------------------------------------------------- lyrics
@@ -42,10 +117,39 @@ def lyric_lines(lyrics: str) -> list[str]:
     return out
 
 
+def _fold(s: str) -> str:
+    """Lowercase, drop apostrophes, strip combining marks so coração matches coracao."""
+    s = unicodedata.normalize("NFKC", s or "").lower().translate(_APOSTROPHE)
+    return "".join(c for c in unicodedata.normalize("NFKD", s) if unicodedata.category(c) != "Mn")
+
+
 def norm_words(s: str) -> list[str]:
-    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
-    s = s.replace("'", "")
-    return re.findall(r"[a-z0-9]+", s)
+    """Lyric/transcript tokens: Latin words keep letters (accents folded); CJK characters are tokens of their own."""
+    s = _fold(s)
+    out, buf = [], []
+
+    def flush():
+        if buf:
+            out.append("".join(buf))
+            buf.clear()
+
+    for ch in s:
+        if _is_cjk(ch):
+            flush()
+            out.append(ch)
+        elif ch.isalnum():
+            buf.append(ch)
+        else:
+            flush()
+    flush()
+    return out
+
+
+def token_seconds(tokens: list[str]) -> float:
+    """Seconds per unmatched token when interpolating: CJK characters are shorter than Latin words."""
+    if tokens and sum(_is_cjk_token(t) for t in tokens) >= max(1, len(tokens) // 2):
+        return 0.22
+    return 0.35
 
 
 # ---------------------------------------------------------------- alignment
@@ -79,37 +183,49 @@ def _load_audio(path: str):
     return np.frombuffer(pcm, np.float32).copy()
 
 
-def _decode(audio: str, prompt: str, cond: bool):
+def _decode(audio: str, prompt: str, cond: bool, language: str | None = None):
     if isinstance(audio, (str, os.PathLike)):
         audio = _load_audio(audio)
-    segs, _ = _model.transcribe(audio, language="en", word_timestamps=True, vad_filter=False,
-                                initial_prompt=prompt[-800:] if (prompt and USE_PROMPT) else None, condition_on_previous_text=cond)
-    return list(segs)   # segments are lazy: decode now so a CUDA library failure surfaces here
+    lang = normalize_language(language)
+    if WHISPER_MODEL.endswith(".en") and lang not in (None, "en"):
+        print("RADIO_LRC_MODEL=%s is English-only; language %s will be treated as en" % (WHISPER_MODEL, lang),
+              file=sys.stderr)
+    segs, info = _model.transcribe(audio, language=lang, word_timestamps=True, vad_filter=False,
+                                   initial_prompt=prompt[-800:] if (prompt and USE_PROMPT) else None,
+                                   condition_on_previous_text=cond)
+    detected = normalize_language(getattr(info, "language", None)) or lang
+    return list(segs), detected   # segments are lazy: decode now so a CUDA library failure surfaces here
 
 
-def transcribe(audio: str, prompt: str, cond: bool = False) -> list[tuple[str, float, float]]:
+def transcribe(audio: str, prompt: str, cond: bool = False,
+               language: str | None = None) -> tuple[list[tuple[str, float, float]], str | None]:
     global _model, DEVICE
     load_model()
     try:
-        segs = _decode(audio, prompt, cond)
+        segs, detected = _decode(audio, prompt, cond, language)
     except RuntimeError as e:
         if DEVICE != "cuda":
             raise
         print("whisper on cuda failed (%s); switching to the cpu" % e, file=sys.stderr)
         DEVICE, _model = "cpu", None
         load_model()
-        segs = _decode(audio, prompt, cond)
+        segs, detected = _decode(audio, prompt, cond, language)
     words = []
     for s in segs:
         for w in (s.words or []):
             for t in norm_words(w.word):
                 words.append((t, float(w.start), float(w.end)))
-    return words
+    return words, detected
 
 
 def _sim(a: str, b: str) -> float:
     if a == b:
         return 1.0
+    # Single CJK characters match only when identical; longer CJK strings may fuzzy-match.
+    if _is_cjk_token(a) or _is_cjk_token(b):
+        if len(a) < 2 or len(b) < 2:
+            return 0.0
+        return difflib.SequenceMatcher(None, a, b).ratio()
     if len(a) < 3 or len(b) < 3:
         return 0.0
     return difflib.SequenceMatcher(None, a, b).ratio()
@@ -155,27 +271,30 @@ def nw(lw: list[str], tw: list[str]) -> list[int | None]:
     return res
 
 
-def align_whisper(audio: str, lines: list[str], duration: float, cond: bool = False) -> tuple[list[tuple[float, str]], float]:
-    words = transcribe(audio, "\n".join(lines), cond)
+def align_whisper(audio: str, lines: list[str], duration: float, cond: bool = False,
+                  language: str | None = None) -> tuple[list[tuple[float, str]], float, str | None]:
+    words, detected = transcribe(audio, "\n".join(lines), cond, language)
     lw, owner = [], []
     for k, ln in enumerate(lines):
         for w in norm_words(ln):
             lw.append(w); owner.append(k)
     if not lw or not words:
-        return [], 0.0
+        return [], 0.0, detected
     idx = nw(lw, [w[0] for w in words])
     cov = sum(x is not None for x in idx) / len(lw)
     starts: list[float | None] = [None] * len(lines)
     ends: list[float | None] = [None] * len(lines)
+    step = token_seconds(lw)
+    back = 0.18 if step < 0.3 else 0.30
     for k in range(len(lines)):
         pos = [p for p, o in enumerate(owner) if o == k]
         hit = [(p, idx[p]) for p in pos if idx[p] is not None]
         if not hit or len(hit) < max(1, round(len(pos) * 0.25)):
             continue
         p0, j0 = hit[0]
-        starts[k] = max(0.0, words[j0][1] - 0.30 * (p0 - pos[0]))   # back off for unmatched leading words
+        starts[k] = max(0.0, words[j0][1] - back * (p0 - pos[0]))   # back off for unmatched leading words
         pl, jl = hit[-1]
-        ends[k] = words[jl][2] + 0.30 * (pos[-1] - pl)
+        ends[k] = words[jl][2] + back * (pos[-1] - pl)
     # enforce monotonic starts: drop outliers that go backwards
     last = -1.0
     for k in range(len(lines)):
@@ -187,7 +306,7 @@ def align_whisper(audio: str, lines: list[str], duration: float, cond: bool = Fa
     # interpolate missing lines between known neighbours, proportional to word counts
     known = [k for k in range(len(lines)) if starts[k] is not None]
     if not known:
-        return [], cov
+        return [], cov, detected
     wc = [max(1, len(norm_words(l))) for l in lines]
     for k in range(len(lines)):
         if starts[k] is not None:
@@ -198,10 +317,10 @@ def align_whisper(audio: str, lines: list[str], duration: float, cond: bool = Fa
             a = ends[prev] if ends[prev] and ends[prev] < starts[nxt] else starts[prev]
             tot = sum(wc[prev + 1:nxt]); before = sum(wc[prev + 1:k])
             starts[k] = a + (starts[nxt] - a) * before / max(1, tot)
-        elif prev is not None:      # after the last heard line: ~0.35 s per word
-            starts[k] = (ends[prev] or starts[prev]) + 0.35 * sum(wc[prev + 1:k]) + 0.3
+        elif prev is not None:      # after the last heard line
+            starts[k] = (ends[prev] or starts[prev]) + step * sum(wc[prev + 1:k]) + 0.3
         else:                       # before the first heard line
-            starts[k] = max(0.0, starts[nxt] - 0.35 * sum(wc[k:nxt]) - 0.3)
+            starts[k] = max(0.0, starts[nxt] - step * sum(wc[k:nxt]) - 0.3)
         ends[k] = None
     out: list[tuple[float, str]] = []
     for k in range(len(lines)):
@@ -212,10 +331,10 @@ def align_whisper(audio: str, lines: list[str], duration: float, cond: bool = Fa
         nxt_t = starts[k + 1] if k + 1 < len(lines) else duration
         if ends[k] is not None and nxt_t - ends[k] > GAP_BLANK:
             out.append((ends[k] + 0.4, ""))
-    return out, cov
+    return out, cov, detected
 
 
-def align_aeneas(audio: str, lines: list[str]) -> list[tuple[float, str]]:
+def align_aeneas(audio: str, lines: list[str], language: str | None = None) -> list[tuple[float, str]]:
     from aeneas.executetask import ExecuteTask
     from aeneas.runtimeconfiguration import RuntimeConfiguration
     from aeneas.task import Task
@@ -224,8 +343,10 @@ def align_aeneas(audio: str, lines: list[str]) -> list[tuple[float, str]]:
         wav, txt = os.path.join(d, "v.wav"), os.path.join(d, "t.txt")
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", audio, "-af",
                         "pan=mono|c0=0.5*c0+0.5*c1,highpass=f=200,lowpass=f=4000", "-ar", "16000", wav], check=True)
-        open(txt, "w").write("\n".join(lines))
-        t = Task(config_string="task_language=eng|is_text_type=plain|os_task_file_format=json")
+        with open(txt, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines))
+        task_lang = aeneas_language(language, "\n".join(lines))
+        t = Task(config_string="task_language=%s|is_text_type=plain|os_task_file_format=json" % task_lang)
         t.audio_file_path_absolute, t.text_file_path_absolute = wav, txt
         espeak = shutil.which("espeak-ng") or shutil.which("espeak")
         rc = RuntimeConfiguration("tts=espeak-ng|tts_path=" + espeak if espeak.endswith("-ng") else "tts=espeak")
@@ -246,31 +367,34 @@ def ts(t: float) -> str:
     return "%02d:%02d.%02d" % (cs // 6000, (cs // 100) % 60, cs % 100)
 
 
-def align(audio: str, lyrics: str, duration: float | None = None) -> dict:
-    """-> {lines: [(sec, text)], aligner, coverage, seconds} ; lines == [] when there is nothing to sing."""
+def align(audio: str, lyrics: str, duration: float | None = None, language: str | None = None) -> dict:
+    """-> {lines: [(sec, text)], aligner, coverage, seconds, language} ; lines == [] when there is nothing to sing.
+    language is an ISO-639-1 code, a name/regional tag, or None/"" for Whisper auto-detect."""
+    lang = normalize_language(language)
     lines = lyric_lines(lyrics)
     if not lines:
-        return {"lines": [], "aligner": None, "coverage": 0.0, "seconds": 0.0}
+        return {"lines": [], "aligner": None, "coverage": 0.0, "seconds": 0.0, "language": lang}
     duration = duration or probe_duration(audio)
     t0 = time.time()
-    out, cov, aligner = [], 0.0, "faster-whisper " + WHISPER_MODEL + " + lyrics NW"
+    out, cov, detected, aligner = [], 0.0, lang, "faster-whisper " + WHISPER_MODEL + " + lyrics NW"
     try:
-        out, cov = align_whisper(audio, lines, duration)
+        out, cov, detected = align_whisper(audio, lines, duration, language=lang)
         if cov < RETRY_BELOW:   # whisper skipped whole sections: decode again conditioned on previous text
-            out2, cov2 = align_whisper(audio, lines, duration, cond=True)
+            out2, cov2, det2 = align_whisper(audio, lines, duration, cond=True, language=lang)
             if cov2 > cov:
-                out, cov = out2, cov2
+                out, cov, detected = out2, cov2, det2 or detected
     except Exception as e:
         print("whisper alignment failed: %s" % e, file=sys.stderr)
+    used = lang or detected or language_from_lyrics(lyrics)
     if not out or cov < MIN_COVERAGE:
         try:
-            out, aligner = align_aeneas(audio, lines), "aeneas (eSpeak+DTW) fallback"
+            out, aligner = align_aeneas(audio, lines, used), "aeneas (eSpeak+DTW) fallback"
         except ImportError:   # no aeneas here (the container): keep whatever whisper managed
             if not out:
                 return {"lines": [], "aligner": None, "coverage": round(cov, 3),
-                        "seconds": round(time.time() - t0, 1), "duration": duration}
+                        "seconds": round(time.time() - t0, 1), "duration": duration, "language": used}
     return {"lines": out, "aligner": aligner, "coverage": round(cov, 3), "seconds": round(time.time() - t0, 1),
-            "duration": duration}
+            "duration": duration, "language": used}
 
 
 def lrc_text(lines: list[tuple[float, str]], title="", artist="", album="", duration=None) -> str:
@@ -367,6 +491,7 @@ def embed(t: dict, flac: str | None, mp3: str | None, lines: list[tuple[float, s
     rf.update(extra or {})
     key = short_key(t.get("keyscale"))
     secs = t.get("seconds")
+    id3_lang = id3_language(t.get("language") or (extra or {}).get("RADIO_LRC_LANGUAGE"))
 
     if flac and os.path.exists(flac):
         def wf(path):
@@ -398,9 +523,9 @@ def embed(t: dict, flac: str | None, mp3: str | None, lines: list[tuple[float, s
             if t.get("bpm"): id3.setall("TBPM", [TBPM(encoding=3, text=str(int(t["bpm"])))])
             if key: id3.setall("TKEY", [TKEY(encoding=3, text=key)])
             if plain:
-                id3.setall("USLT", [USLT(encoding=3, lang="eng", desc="", text=plain)])
+                id3.setall("USLT", [USLT(encoding=3, lang=id3_lang, desc="", text=plain)])
             if lines:
-                id3.setall("SYLT", [SYLT(encoding=3, lang="eng", format=2, type=1, desc="",
+                id3.setall("SYLT", [SYLT(encoding=3, lang=id3_lang, format=2, type=1, desc="",
                                          text=[(x, int(round(s * 1000))) for s, x in lines])])
             for k in LEGACY_TXXX:
                 id3.delall("TXXX:" + k)
@@ -410,19 +535,21 @@ def embed(t: dict, flac: str | None, mp3: str | None, lines: list[tuple[float, s
         _atomic(mp3, wm)
 
 
-def process(t: dict, base: str, force: bool = False) -> dict:
+def process(t: dict, base: str, force: bool = False, language: str | None = None) -> dict:
     """Align + write <base>.lrc + embed tags for one tracks row. base = /data/tracks/<user>/<id>."""
     flac, mp3, lrcp = base + ".flac", base + ".mp3", base + ".lrc"
     audio = flac if os.path.exists(flac) else mp3
     res = {"id": t["id"], "status": "skip-instrumental"}
     lines, lrc, extra = [], None, {}
+    lang = language if language is not None else t.get("language")
     if not t.get("instrumental") and lyric_lines(t.get("lyrics") or ""):
         if os.path.exists(lrcp) and not force:
-            lrc = open(lrcp).read()
+            with open(lrcp, encoding="utf-8") as fh:
+                lrc = fh.read()
             lines = parse_lrc(lrc)
             res.update(status="reused-lrc")
         else:
-            a = align(audio, t["lyrics"], probe_duration(audio))
+            a = align(audio, t["lyrics"], probe_duration(audio), language=lang)
             lines = a["lines"]
             if lines:
                 album = ""
@@ -433,13 +560,16 @@ def process(t: dict, base: str, force: bool = False) -> dict:
                     album = ""
                 lrc = lrc_text(lines, t["title"], t["user"], album, a["duration"])
                 tmp = lrcp + ".tmp"
-                open(tmp, "w").write(lrc)
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(lrc)
                 st = os.stat(audio); os.chown(tmp, st.st_uid, st.st_gid); os.chmod(tmp, 0o644)
                 os.replace(tmp, lrcp)
                 res.update(status="lrc", aligner=a["aligner"], coverage=a["coverage"], secs=a["seconds"],
                            duration=round(a["duration"], 1), first=round(lines[0][0], 2), last=round(lines[-1][0], 2),
-                           nlines=len([x for x in lines if x[1]]))
+                           nlines=len([x for x in lines if x[1]]), language=a.get("language"))
                 extra = {"RADIO_LRC_ALIGNER": a["aligner"], "RADIO_LRC_COVERAGE": "%.3f" % a["coverage"]}
+                if a.get("language"):
+                    extra["RADIO_LRC_LANGUAGE"] = a["language"]
             else:
                 res.update(status="align-failed")
     elif not t.get("instrumental"):
@@ -473,19 +603,24 @@ def main():
     a1 = sub.add_parser("align", help="align one audio file; prints JSON {lines, lrc, ...}")
     a1.add_argument("--audio", required=True); a1.add_argument("--lyrics-file", required=True)
     a1.add_argument("--title", default=""); a1.add_argument("--artist", default="")
+    a1.add_argument("--language", default="", help="ISO-639-1 (en, pt, es, it, zh, ...) or omit for auto-detect")
     a1.add_argument("--out", help="also write the LRC here")
     a2 = sub.add_parser("backfill", help="process tracks from radio.db")
     a2.add_argument("--db", required=True); a2.add_argument("--tracks", required=True)
     a2.add_argument("--id", action="append"); a2.add_argument("--force", action="store_true")
     a2.add_argument("--missing", action="store_true", help="only tracks without a .lrc / RADIO_TRACK_ID tag")
     a2.add_argument("--shard", default="0/1", help="i/n: process every n-th track starting at i")
+    a2.add_argument("--language", default="", help="override language for every track (else tracks.language, else auto)")
     args = ap.parse_args()
     if args.cmd == "align":
-        a = align(args.audio, open(args.lyrics_file).read())
+        with open(args.lyrics_file, encoding="utf-8") as fh:
+            lyrics = fh.read()
+        a = align(args.audio, lyrics, language=args.language)
         lrc = lrc_text(a["lines"], args.title, args.artist, "", a.get("duration")) if a["lines"] else ""
         if args.out and lrc:
-            open(args.out, "w").write(lrc)
-        print(json.dumps({**a, "lrc": lrc}))
+            with open(args.out, "w", encoding="utf-8") as fh:
+                fh.write(lrc)
+        print(json.dumps({**a, "lrc": lrc}, ensure_ascii=False))
         return
     import sqlite3
     c = sqlite3.connect("file:%s?mode=ro" % args.db, uri=True)
@@ -502,7 +637,8 @@ def main():
         if not (os.path.exists(base + ".flac") or os.path.exists(base + ".mp3")):
             print(json.dumps({"id": r["id"], "status": "no-audio"})); continue
         try:
-            print(json.dumps(process(r, base, args.force)), flush=True)
+            print(json.dumps(process(r, base, args.force, language=args.language or None),
+                             ensure_ascii=False), flush=True)
         except Exception as e:
             print(json.dumps({"id": r["id"], "status": "error", "error": repr(e)[:300]}), flush=True)
 

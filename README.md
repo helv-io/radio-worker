@@ -10,7 +10,7 @@ another host is an env change on the workers; no code changes.
 | `compose` | `POST /compose` | Maestro's LLM: llama.cpp in the dockerized `radio-llm` stack, which the worker starts/stops |
 | `render_audio` | `POST /generate` | ACE Music (`acemusic`, port 23765) |
 | `render_art` | `POST /art` | SDXL-Turbo: stable-diffusion.cpp `sd-cli` (`RADIO_ART_ENGINE=sdcpp`) or diffusers fp16 with CPU offload (`diffusers`) |
-| `align_lyrics` | `POST /align` | faster-whisper small.en word timestamps + Needleman-Wunsch alignment to the known lyrics (`radio_lrc.py`) |
+| `align_lyrics` | `POST /align` | faster-whisper `small` (multilingual) word timestamps + Needleman-Wunsch alignment to the known lyrics (`radio_lrc.py`) |
 | `embed` | `POST /embed` | bge-small (`BAAI/bge-small-en-v1.5`) sentence embeddings, L2-normalised |
 
 A worker loads only the models of the capabilities it provides: the docker-host container never touches ACE or the LLM, and
@@ -35,7 +35,7 @@ POST /compose        (compose)       OpenAI-style chat request -> chat completio
 POST /generate       (render_audio)  {caption, lyrics, seed, async, meta, align?, art?} -> async: 202 {job}
 GET  /jobs, /jobs/<id>               async render jobs (finished ones kept 6 h on disk, adopted after a redeploy)
 POST /art            (render_art)    {prompt, seed} -> {file, seconds, backend, seed, prompt, size, engine}
-POST /align          (align_lyrics)  {lyrics, audio_b64, format?, title?, artist?} -> {text (LRC), aligner, coverage, seconds, node}
+POST /align          (align_lyrics)  {lyrics, audio_b64, format?, title?, artist?, language?} -> {text (LRC), aligner, coverage, seconds, node}
 POST /embed          (embed)         {texts[1..256]} -> {model, dim, vectors}
 GET|DELETE /files/<name>.{flac,png,lrc}
 POST /release        unload ACE now (render_audio nodes)
@@ -67,7 +67,7 @@ advertise them.
 | `RADIO_ART_OFFLOAD` | `model` | diffusers: `model` (~5.5 GB peak), `sequential` (~2-3 GB, slower), `none` (~7.5 GB). A CUDA OOM retries once sequentially. |
 | `RADIO_ART_HF_MODEL`, `RADIO_ART_HF_VAE`, `RADIO_ART_IDLE_UNLOAD` | `stabilityai/sdxl-turbo`, `madebyollin/sdxl-vae-fp16-fix`, `0` | diffusers model, fp16-safe VAE, idle unload seconds (0 = keep). |
 | `RADIO_LRC_INPROCESS` | `0` | `1` = run the aligner inside the worker (container); `0` = spawn `RADIO_LRC_PYTHON` (the aligner venv, GPU-host layout). |
-| `RADIO_LRC_DEVICE`, `RADIO_LRC_COMPUTE`, `RADIO_LRC_THREADS`, `RADIO_LRC_MODEL`, `RADIO_LRC_MODEL_DIR`, `RADIO_LRC_TIMEOUT` | `cpu`, int8, 12, `small.en` | align_lyrics. `cuda` needs CTranslate2's CUDA 12 cuBLAS/cuDNN 9 libs and falls back to the CPU when they are missing. |
+| `RADIO_LRC_DEVICE`, `RADIO_LRC_COMPUTE`, `RADIO_LRC_THREADS`, `RADIO_LRC_MODEL`, `RADIO_LRC_MODEL_DIR`, `RADIO_LRC_TIMEOUT` | `cpu`, int8, 12, `small` | align_lyrics. Default Whisper model is multilingual `small` (same CPU footprint as `small.en`). `/align` and `radio_lrc.py align --language` take an optional ISO-639-1 code (`en`, `pt`, `es`, `it`, `zh`, …), a name, or a regional tag (`pt-BR`, `zh-CN`); omitted/`null`/`""` lets Whisper auto-detect. `cuda` needs CTranslate2's CUDA 12 cuBLAS/cuDNN 9 libs and falls back to the CPU when they are missing. Hosts with `HF_HUB_OFFLINE=1` must already have the `small` weights in `RADIO_LRC_MODEL_DIR`. |
 | `RADIO_EMBED_MODEL`, `RADIO_EMBED_DEVICE` | `BAAI/bge-small-en-v1.5`, `auto` | embed. |
 
 ## docker-host: container worker (Komodo stack `radio-worker`)
@@ -85,7 +85,7 @@ models are cached in `/docker/radio-worker` (writable by uid 1000).
 | Worker script | `~/.local/opt/radio-worker/radio_worker.py` |
 | Lyrics aligner | `~/.local/opt/radio-worker/radio_lrc.py` (only used when `align_lyrics` is on this host) |
 | Aligner venv | `~/.local/opt/radio-worker/aligner-venv/` (Python 3.11) |
-| Aligner models | `~/.local/opt/radio-worker/models/` (faster-whisper small.en) |
+| Aligner models | `~/.local/opt/radio-worker/models/` (faster-whisper small) |
 | systemd user unit | `~/.config/systemd/user/radio-worker.service` |
 | Environment / secrets | `~/.config/radio-worker.env` (mode 600, **not** in this repo) |
 | Output cache | `~/.cache/radio-worker/` |
@@ -121,12 +121,12 @@ Worker settings: `RADIO_SD_CLI`, `RADIO_ART_MODEL`, `RADIO_ART_SIZE` (768), `RAD
 
 ## Layout
 
-- `radio_worker.py`: the worker (v2.0.0, capability protocol v1). Stdlib only.
-- `radio_lrc.py`: synced-lyrics aligner and tagger (v1.1.0)
+- `radio_worker.py`: the worker (v2.1.0, capability protocol v1). Stdlib only.
+- `radio_lrc.py`: synced-lyrics aligner and tagger (v1.2.0)
 - `radio_ml.py`: torch-backed capabilities (diffusers SDXL-Turbo, bge-small); imported only when configured
 - `docker/Dockerfile`, `requirements-ml.txt`: the container worker image
 - `deploy/docker/`: Komodo stack + env template for docker-host
 - `systemd/radio-worker.service`: the GPU-host user unit
 - `radio-worker.env.example`: env file template with the token redacted
 - `requirements-aligner.txt`: Python deps of the GPU-host aligner venv
-- `tests/`: protocol tests (stdlib, models faked)
+- `tests/`: protocol tests and lyrics-aligner unit tests (stdlib, models faked)
