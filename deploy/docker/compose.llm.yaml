@@ -1,0 +1,27 @@
+# OpenAI-compatible llama.cpp server for the compose capability.
+#   docker compose --env-file .env.llm -f compose.llm.yaml up -d
+# Point the worker at it with RADIO_LLM_URL=http://127.0.0.1:8090 and RADIO_LLM_MODEL matching RADIO_LLM_ALIAS.
+#
+# Default GGUF: Qwen3.5-9B Q4_K_M (fits a 16 GB GPU next to ACE when they take turns).
+# Lighter:  Qwen3.5-4B  Q4_K_M  (~3 GB)   RADIO_LLM_GGUF=/models/Qwen3.5-4B-Q4_K_M.gguf   RADIO_LLM_ALIAS=qwen3.5-4b
+# Heavier:  Qwen4-35B-A3B Q4_K_M          RADIO_LLM_GGUF=/models/Qwen4-35B-A3B-Q4_K_M.gguf RADIO_LLM_ALIAS=qwen4-35b-a3b
+#           Needs more VRAM or CPU offload; 16 GB cards usually keep the 9B default.
+services:
+  radio-llm:
+    container_name: radio-llm
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    restart: "no"
+    runtime: nvidia
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - LLAMA_ARG_MODEL=${RADIO_LLM_GGUF:-/models/Qwen3.5-9B-Q4_K_M.gguf}
+      - LLAMA_ARG_ALIAS=${RADIO_LLM_ALIAS:-qwen3.5-9b}
+      - LLAMA_ARG_CTX_SIZE=${RADIO_LLM_CTX:-8192}
+      - LLAMA_ARG_N_GPU_LAYERS=${RADIO_LLM_GPU_LAYERS:-99}
+      - LLAMA_ARG_HOST=0.0.0.0
+      - LLAMA_ARG_PORT=8080
+    ports:
+      - "${RADIO_LLM_PORT:-8090}:8080"
+    volumes:
+      - ${RADIO_LLM_MODELS:-/docker/radio-llm}:/models
