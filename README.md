@@ -17,6 +17,10 @@ A worker loads only the models of the capabilities it provides.
 
 **Powered by [ACE Music](https://acemusic.ai).** **Powered by Stability AI.**
 
+## Support the Project
+
+There are never enough GPUs. If this worker saved you a cloud bill, [buy a coffee](https://buymeacoffee.com/helvio) and help fund the next card.
+
 ## Hardware
 
 | | Minimum | Recommended |
@@ -220,7 +224,13 @@ split files from the stable-diffusion.cpp model docs, and raise `RADIO_ART_STEPS
 - **Powered by Stability AI.** Default cover art uses SDXL-Turbo. This Stability AI Model is licensed under the
   Stability AI Community License, Copyright © Stability AI Ltd. All Rights Reserved.
 
-This repository does not ship a project `LICENSE` file yet.
+## License
+
+`helv-io/radio-worker` is licensed under the **GNU Affero General Public License v3.0** ([AGPL-3.0](LICENSE)): free for personal use, self-hosting, and open-source hacking.
+
+**Commercial Licensing.** Companies looking to embed this in a proprietary product, offer a closed-source hosted service, or discuss commercial licensing or acquisition can reach out via GitHub or [https://helv.io](https://helv.io).
+
+Third-party model weights keep their own licenses, listed in the model options table and the attributions above.
 
 ## Layout
 
@@ -232,4 +242,5 @@ This repository does not ship a project `LICENSE` file yet.
 - `systemd/radio-worker.service`: the GPU-host user unit
 - `radio-worker.env.example`: env file template with the token redacted
 - `requirements-aligner.txt`: Python deps of the native aligner venv
+- `LICENSE`: GNU Affero General Public License v3.0
 - `tests/`: protocol tests and lyrics-aligner unit tests (stdlib, models faked)
