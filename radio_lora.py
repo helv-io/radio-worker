@@ -29,7 +29,7 @@ TARGETS = ("lm", "dit", "both")
 MIN_TRACKS = int(os.environ.get("RADIO_LORA_MIN_TRACKS", "5"))
 MAX_TRACKS = int(os.environ.get("RADIO_LORA_MAX_TRACKS", "60"))
 MAX_UNCOMPRESSED = int(os.environ.get("RADIO_LORA_MAX_UNCOMPRESSED_MIB", "1024")) * 1024 * 1024
-MIN_DURATION = float(os.environ.get("RADIO_LORA_MIN_DURATION", "10"))
+MIN_DURATION = float(os.environ.get("RADIO_LORA_MIN_DURATION", "20"))
 MAX_DURATION = float(os.environ.get("RADIO_LORA_MAX_DURATION", "600"))
 MAX_UPLOAD = int(os.environ.get("RADIO_LORA_MAX_UPLOAD_MIB", "1024")) * 1024 * 1024
 MAX_CHUNK = int(os.environ.get("RADIO_LORA_MAX_CHUNK_MIB", "96")) * 1024 * 1024
@@ -518,8 +518,16 @@ def validate_and_caption(dataset: pathlib.Path, tracks: list[pathlib.Path], meta
     for path in tracks:
         info = ffprobe_info(path)
         dur = info["duration"]
-        if dur < MIN_DURATION or dur > MAX_DURATION:
-            raise ValueError(f"{path.name}: duration {dur:.1f}s is outside {MIN_DURATION:.0f}-{MAX_DURATION:.0f}s")
+        if dur < MIN_DURATION:
+            raise ValueError(
+                f"{path.name}: Too short, tracks must be at least {MIN_DURATION:.0f} seconds "
+                f"(got {dur:.1f}s)"
+            )
+        if dur > MAX_DURATION:
+            raise ValueError(
+                f"{path.name}: Too long, tracks must be at most {MAX_DURATION:.0f} seconds "
+                f"(got {dur:.1f}s)"
+            )
         caption = _caption(style, name, trigger, info, path.stem)
         payload = {"caption": caption}
         if info.get("bpm"):

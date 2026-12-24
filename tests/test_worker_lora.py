@@ -316,6 +316,30 @@ class LoraWorker(unittest.TestCase):
             radio_lora.parse_lora_request({"id": "missing", "user": "ada"})
         self.assertIsNone(radio_lora.parse_lora_request(None))
 
+    def test_min_duration_default_matches_trainer(self):
+        self.assertEqual(self._limits[2], 20.0)
+        self.assertEqual(self._limits[3], 600.0)
+        self.assertEqual(self._limits[0], 5)
+        self.assertEqual(self._limits[1], 60)
+
+    def test_short_track_rejected_before_training(self):
+        radio_lora.MIN_DURATION = 20.0
+        short = self.audio / "short.wav"
+        ok = self.audio / "ok.wav"
+        _wav(short, seconds=15.0, title="Short")
+        _wav(ok, seconds=21.0, title="Ok")
+        blob = _zip_bytes({"short.wav": short, "ok.wav": ok})
+        uid = self._upload(blob)
+        code, committed = self.call("POST", f"/lora/upload/{uid}/commit", {})
+        self.assertEqual(code, 200, committed)
+        rec = self._wait(committed["job_id"])
+        self.assertEqual(rec["status"], "error", rec)
+        msg = rec.get("message", "")
+        self.assertIn("Too short", msg)
+        self.assertIn("at least 20 seconds", msg)
+        self.assertIn("short.wav", msg)
+        self.assertFalse((self.lora / "output" / "ada" / committed["lora_id"]).exists())
+
 
 if __name__ == "__main__":
     unittest.main()
