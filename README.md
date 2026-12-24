@@ -177,7 +177,7 @@ minutes cold); unchanged LoRAs cost nothing.
 
 Training needs the host pipeline in `RADIO_LORA_DIR` (`train_house_lora.sh`, and `fix_dit_lora.py` if the trainer
 uses it). The worker extracts the archive safely (no zip-slip, absolute paths, symlinks, or nested archives), keeps
-`.wav` / `.mp3` / `.flac` / `.ogg` tracks (5–60 files, at most 1 GB uncompressed, each 10 s–10 min), and writes a
+`.wav` / `.mp3` / `.flac` / `.ogg` tracks (5–60 files, at most 1 GB uncompressed, each 20 s–10 min), and writes a
 same-stem `.json` caption from `style_hint` plus tags (title, genre, date, BPM). After success or failure it deletes
 the staging tree and `$RADIO_LORA_DIR/runs/<id>-*`, and keeps the `.safetensors` files plus a short `train.log`.
 
@@ -194,6 +194,9 @@ the staging tree and `$RADIO_LORA_DIR/runs/<id>-*`, and keeps the `.safetensors`
 | `RADIO_LLM_CONTAINER`, `RADIO_LLM_URL`, `RADIO_LLM_MODEL`, `RADIO_LLM_UNIT`, `RADIO_LLM_BACKEND_PORT` | | compose: the LLM container/unit the worker starts/stops and talks to. |
 | `RADIO_ACE_PRECISION`, `RADIO_LM_SHARE_MAX`, `RADIO_FOREIGN_GPU_MIB`, `RADIO_IDLE_UNLOAD` | | render_audio: ACE settings, foreign-VRAM busy limit, idle unload. |
 | `RADIO_LORA_DIR` | `~/radio-lora` | train_lora: dataset staging, `train_house_lora.sh`, and trained weights. Host-specific; keep it in the env file. |
+| `RADIO_LORA_MIN_DURATION` | `20` | train_lora: reject tracks shorter than this many seconds during dataset validation (before training). Matches `train_house_lora.sh`. |
+| `RADIO_LORA_MAX_DURATION` | `600` | train_lora: reject tracks longer than this many seconds. |
+| `RADIO_LORA_MIN_TRACKS`, `RADIO_LORA_MAX_TRACKS` | `5`, `60` | train_lora: accepted track count after extraction. |
 | `RADIO_ART_ENGINE` | `sdcpp` | render_art engine: `sdcpp` (`RADIO_SD_CLI`, `RADIO_ART_MODEL`, `RADIO_ART_GPU_MIB`, `RADIO_ART_CPU_THREADS`) or `diffusers`. |
 | `RADIO_ART_SIZE`, `RADIO_ART_STEPS` | sdcpp 768/4, diffusers 512/1 | |
 | `RADIO_ART_OFFLOAD` | `model` | diffusers: `model` (~5.5 GB peak), `sequential` (~2-3 GB, slower), `none` (~7.5 GB). A CUDA OOM retries once sequentially. |
@@ -267,7 +270,7 @@ Third-party model weights keep their own licenses, listed in the model options t
 
 ## Layout
 
-- `radio_worker.py`: the worker (v2.2.0, capability protocol v1). Stdlib only.
+- `radio_worker.py`: the worker (v2.4.0, capability protocol v1). Stdlib only.
 - `radio_lora.py`: LoRA paths, chunked uploads, safe extract, captions (stdlib; mutagen optional).
 - `radio_lrc.py`: synced-lyrics aligner and tagger (v1.2.0)
 - `radio_ml.py`: torch-backed capabilities (diffusers SDXL-Turbo, bge-small); imported only when configured

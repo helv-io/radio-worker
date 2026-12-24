@@ -61,7 +61,7 @@ ACE_PORT = 23765
 # means the GPU is not free: the node reports itself busy and gives the card back.
 FOREIGN_LIMIT = int(os.environ.get("RADIO_FOREIGN_GPU_MIB", "1000"))
 OURS = ("acemusic", "llama-server", "VLLM", "EngineCore", "sd-cli")
-VERSION = "2.2.0"
+VERSION = "2.4.0"
 PROTOCOL = 1                  # capability-worker protocol version reported by /capabilities
 HOST = socket.gethostname()
 KNOWN_CAPS = ("compose", "render_audio", "render_art", "align_lyrics", "embed", "train_lora")
