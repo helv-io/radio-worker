@@ -43,7 +43,7 @@ EOF
 WORKDIR /opt/radio-worker
 COPY requirements-ml.txt .
 RUN pip install -r requirements-ml.txt
-COPY radio_worker.py radio_lrc.py radio_ml.py ./
+COPY radio_worker.py radio_lora.py radio_lrc.py radio_ml.py ./
 
 # uid 1000 owns the model cache and scratch space (the host bind mount must be writable by 1000)
 RUN (getent passwd 1000 >/dev/null || useradd --uid 1000 --create-home radio) \

@@ -16,8 +16,10 @@ jobs:
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.15"
+      - name: ffprobe for LoRA duration checks
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Compile
-        run: python -m compileall -q radio_worker.py radio_lrc.py radio_ml.py tests
+        run: python -m compileall -q radio_worker.py radio_lora.py radio_lrc.py radio_ml.py tests
       - name: Capability protocol tests
         run: python -m unittest discover -s tests -v
 
