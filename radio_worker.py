@@ -7,6 +7,8 @@ A worker provides some of a fixed set of capabilities, chosen by RADIO_WORKER_CA
   render_art    SDXL-Turbo cover art (stable-diffusion.cpp or diffusers)       POST /art
   align_lyrics  faster-whisper small + Needleman-Wunsch LRC alignment         POST /align
   embed         bge-small text embeddings for taste similarity                 POST /embed
+  train_lora    house LoRA from a listener's uploaded tracks                   POST /lora/upload/init
+               (advertised only when $RADIO_LORA_DIR/train_house_lora.sh exists)
 GET /capabilities (and /health) advertise the set, the host and the GPU. A worker loads only the models for
 the capabilities it provides, so any stage can move to any host by changing env only.
 
@@ -23,6 +25,7 @@ import glob
 import json
 import os
 import pathlib
+import queue
 import shutil
 import socket
 import subprocess
@@ -32,6 +35,8 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+
+import radio_lora
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -56,10 +61,10 @@ ACE_PORT = 23765
 # means the GPU is not free: the node reports itself busy and gives the card back.
 FOREIGN_LIMIT = int(os.environ.get("RADIO_FOREIGN_GPU_MIB", "1000"))
 OURS = ("acemusic", "llama-server", "VLLM", "EngineCore", "sd-cli")
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 PROTOCOL = 1                  # capability-worker protocol version reported by /capabilities
 HOST = socket.gethostname()
-KNOWN_CAPS = ("compose", "render_audio", "render_art", "align_lyrics", "embed")
+KNOWN_CAPS = ("compose", "render_audio", "render_art", "align_lyrics", "embed", "train_lora")
 
 
 def parse_caps(raw: str | None, shared: bool) -> set[str]:
@@ -125,13 +130,20 @@ sync_waiters = 0           # synchronous callers (/art, /compose) waiting for or
 JOBS: dict[str, dict] = {}     # async jobs: id -> {status, meta, result, error, created}
 jobs_lock = threading.Lock()
 state = {
-    "phase": "idle",          # idle | loading | generating | composing | unloading
+    "phase": "idle",          # idle | loading | generating | composing | unloading | rendering | training
     "last_use": 0.0,
     "jobs_done": 0,
     "last_error": "",
     "last_rtf": None,
     "started": time.time(),
+    "active_lora": None,      # normalized LoRA tuple currently loaded in ACE, or None for the base model
+    "ace_lora_known": False,  # False after a worker restart until we (re)start ACE ourselves
 }
+LORA_JOBS: dict[str, dict] = {}
+lora_jobs_lock = threading.Lock()
+train_q: queue.Queue = queue.Queue()
+train_busy = threading.Event()     # a training job is queued or running
+_train_thread_started = False
 
 
 class Busy(Exception):
@@ -297,9 +309,36 @@ def ace_loaded() -> bool:
     return port_open(ACE_PORT)
 
 
-def ensure_ace():
-    if ace_loaded():
+def advertised_caps() -> list[str]:
+    caps = set(CAPS)
+    if radio_lora.train_ready():
+        caps.add("train_lora")
+    else:
+        caps.discard("train_lora")
+    return sorted(caps)
+
+
+def health_phase() -> str:
+    p = state["phase"]
+    if p == "training" or train_busy.is_set():
+        return "training"
+    if p == "composing":
+        return "composing"
+    if p in ("rendering", "generating", "loading"):
+        return "rendering"
+    return "idle"
+
+
+def ensure_ace(lora=None):
+    """Load ACE, with the requested LoRA. Reuse the running service when the LoRA tuple is unchanged.
+    A LoRA change restarts ACE only: the LLM stays down (unload_ace(restart_llm=False))."""
+    spec = radio_lora.parse_lora_request(lora)
+    wanted = radio_lora.lora_tuple(spec)
+    if ace_loaded() and state.get("ace_lora_known") and state.get("active_lora") == wanted:
         return
+    if ace_loaded():
+        # Different LoRA, unknown leftover service, or a previous crash: drop ACE, keep the LLM down.
+        unload_ace(restart_llm=False)
     if contended():
         raise Busy(f"GPU in use by something else ({foreign_gpu_mib()} MiB)")
     state["phase"] = "loading"
@@ -307,13 +346,16 @@ def ensure_ace():
         stop_inkling()
     patch_fp16()
     patch_lm_share()
-    log("starting ACE service", PRECISION)
+    argv = [ACE, "service", "start", "--precision", PRECISION] + radio_lora.ace_lora_argv(spec)
+    log("starting ACE service", PRECISION, "lora", (spec or {}).get("id") or "-")
     t = time.time()
-    r = run([ACE, "service", "start", "--precision", PRECISION], timeout=1500)
+    r = run(argv, timeout=1500)
     if not ace_loaded():
         if SHARED:
             start_inkling()
         raise RuntimeError("ACE service did not start: " + (r.stderr or r.stdout)[-800:])
+    state["active_lora"] = wanted
+    state["ace_lora_known"] = True
     log(f"ACE ready in {time.time() - t:.0f}s")
 
 
@@ -322,6 +364,8 @@ def unload_ace(restart_llm: bool = True):
         state["phase"] = "unloading"
         log("stopping ACE service")
         run([ACE, "service", "stop"], timeout=180)
+    state["active_lora"] = None
+    state["ace_lora_known"] = True
     if SHARED and restart_llm:
         start_inkling()
     state["phase"] = "idle"
@@ -495,6 +539,8 @@ def check_body(body: dict):
     caption = (body.get("caption") or "").strip()
     if not caption or caption.startswith("-"):
         raise ValueError("caption required (cannot start with '-')")
+    if body.get("lora") not in (None, "", {}):
+        radio_lora.parse_lora_request(body.get("lora"))
 
 
 def submit(body: dict) -> dict:
@@ -696,18 +742,23 @@ def engines() -> dict:
         out["align_lyrics"] = "faster-whisper " + os.environ.get("RADIO_LRC_MODEL", "small") + " + Needleman-Wunsch"
     if "embed" in CAPS:
         out["embed"] = os.environ.get("RADIO_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
+    if "train_lora" in advertised_caps():
+        out["train_lora"] = "train_house_lora.sh"
     return out
 
 
 def capabilities() -> dict:
     """GET /capabilities: what this worker does, where, and on which GPU. No secrets; no auth needed."""
-    ready = {c: True for c in CAPS}
-    if "render_art" in CAPS:
+    caps = advertised_caps()
+    ready = {c: True for c in caps}
+    if "render_art" in caps:
         ready["render_art"] = art_ready()
-    if "align_lyrics" in CAPS:
+    if "align_lyrics" in caps:
         ready["align_lyrics"] = aligner_ready()
+    if "train_lora" in caps:
+        ready["train_lora"] = radio_lora.train_ready()
     return {"protocol": PROTOCOL, "node": NODE, "host": HOST, "version": VERSION,
-            "capabilities": sorted(CAPS), "ready": ready, "engines": engines(), "gpu": gpu_mem()}
+            "capabilities": caps, "ready": ready, "engines": engines(), "gpu": gpu_mem()}
 
 
 def _generate(body: dict, job: str | None = None) -> dict:
@@ -720,8 +771,8 @@ def _generate(body: dict, job: str | None = None) -> dict:
         raise Busy(f"GPU in use by something else ({foreign_gpu_mib()} MiB)")
     with gpu_lock:
         state["last_use"] = time.time()
-        ensure_ace()
-        state["phase"] = "generating"
+        ensure_ace(body.get("lora"))
+        state["phase"] = "rendering"
         cmd = [ACE, "run", caption[:3000], "--json", "--quiet", "-o", str(out)]
         lyr_file = None
         if lyrics:
@@ -842,13 +893,166 @@ def _compose(body: dict) -> dict:
             state["phase"] = "idle"
 
 
+TRAIN_TIMEOUT = int(os.environ.get("RADIO_LORA_TRAIN_TIMEOUT", "14400"))
+train_pending = 0
+
+
+def require_train():
+    if "train_lora" not in advertised_caps():
+        raise LookupError("capability train_lora is not provided by this worker")
+
+
+def ensure_train_worker():
+    global _train_thread_started
+    if _train_thread_started:
+        return
+    _train_thread_started = True
+    threading.Thread(target=_train_loop, daemon=True, name="lora-train").start()
+
+
+def _lora_job_set(job_id: str, **kw):
+    with lora_jobs_lock:
+        rec = LORA_JOBS.get(job_id) or radio_lora.load_job(job_id) or {"job_id": job_id}
+        rec.update(kw)
+        LORA_JOBS[job_id] = rec
+    radio_lora.persist_job(rec)
+    return rec
+
+
+def lora_job_info(job_id: str) -> dict | None:
+    with lora_jobs_lock:
+        rec = LORA_JOBS.get(job_id)
+    if not rec:
+        rec = radio_lora.load_job(job_id)
+        if rec:
+            with lora_jobs_lock:
+                LORA_JOBS[job_id] = rec
+    return rec
+
+
+def lora_upload_init(body: dict) -> dict:
+    require_train()
+    return radio_lora.init_upload(body)
+
+
+def lora_upload_commit(upload_id: str) -> dict:
+    global train_pending
+    require_train()
+    meta, archive = radio_lora.assemble_upload(upload_id)
+    job_id, lora_id = radio_lora.new_ids()
+    rec = {
+        "job_id": job_id, "lora_id": lora_id, "user": meta["user"], "status": "queued",
+        "upload_id": upload_id, "archive": str(archive), "meta": meta, "created": time.time(),
+        "message": "",
+    }
+    _lora_job_set(job_id, **{k: v for k, v in rec.items() if k != "job_id"})
+    with lora_jobs_lock:
+        train_pending += 1
+        train_busy.set()
+    ensure_train_worker()
+    train_q.put(job_id)
+    return {"job_id": job_id, "lora_id": lora_id}
+
+
+def _train_loop():
+    global train_pending
+    while True:
+        job_id = train_q.get()
+        try:
+            _run_lora_job(job_id)
+        except Exception as e:
+            log("lora train loop", job_id, e)
+            try:
+                _lora_job_set(job_id, status="error", message=str(e)[:1500])
+            except Exception:
+                pass
+        finally:
+            train_q.task_done()
+            with lora_jobs_lock:
+                train_pending = max(0, train_pending - 1)
+                if train_pending == 0:
+                    train_busy.clear()
+
+
+def _run_lora_job(job_id: str):
+    rec = lora_job_info(job_id)
+    if not rec:
+        return
+    user, lora_id = rec["user"], rec["lora_id"]
+    meta = rec.get("meta") or {}
+    upload_id = rec.get("upload_id")
+    archive = pathlib.Path(rec.get("archive") or "")
+    staging = radio_lora.staging_dir(job_id)
+    log_text = ""
+    _lora_job_set(job_id, status="running", message="extracting dataset")
+    try:
+        tracks = radio_lora.extract_archive(archive, staging, meta.get("filename") or "")
+        radio_lora.validate_and_caption(staging, tracks, meta)
+        _lora_job_set(job_id, message="waiting for GPU")
+        with gpu_lock:
+            state["last_use"] = time.time()
+            state["phase"] = "training"
+            try:
+                if ace_loaded():
+                    unload_ace(restart_llm=False)
+                if SHARED:
+                    stop_inkling()
+                state["phase"] = "training"
+                _lora_job_set(job_id, message="training")
+                argv = radio_lora.train_argv(staging, lora_id, meta)
+                env = os.environ.copy()
+                env["RADIO_LORA_DIR"] = str(radio_lora.lora_root())
+                log("lora train", lora_id, meta.get("target"))
+                r = subprocess.run(argv, text=True, capture_output=True, timeout=TRAIN_TIMEOUT,
+                                   stdin=subprocess.DEVNULL, cwd=str(radio_lora.lora_root()), env=env)
+                log_text = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+                if r.returncode != 0:
+                    raise RuntimeError(f"train_house_lora.sh exited {r.returncode}: {log_text[-1200:]}")
+                found = radio_lora.collect_outputs(user, lora_id, meta.get("target") or "lm")
+                radio_lora.keep_log(user, lora_id, log_text)
+                _lora_job_set(job_id, status="done", message="trained",
+                              has_lm=found["has_lm"], has_dit=found["has_dit"])
+                log("lora trained", lora_id, found)
+            finally:
+                state["last_use"] = time.time()
+                state["phase"] = "idle"
+    except Exception as e:
+        msg = str(e)[:1500]
+        if log_text:
+            radio_lora.keep_log(user, lora_id, log_text)
+        _lora_job_set(job_id, status="error", message=msg)
+        state["last_error"] = f"{time.strftime('%H:%M:%S')} {e}"[:600]
+        log("lora job", job_id, "failed:", e)
+        try:
+            radio_lora.delete_lora(user, lora_id)
+            if log_text:
+                radio_lora.keep_log(user, lora_id, log_text)
+        except Exception:
+            pass
+    finally:
+        radio_lora.cleanup_job_dirs(job_id, lora_id, upload_id)
+
+
+def lora_delete(user: str, lora_id: str) -> dict:
+    user, lora_id = radio_lora.safe_id(user, "user"), radio_lora.safe_id(lora_id, "lora_id")
+    active = state.get("active_lora")
+    if isinstance(active, tuple) and active[0] == lora_id and active[1] == user:
+        with gpu_lock:
+            unload_ace(restart_llm=False)
+    radio_lora.delete_lora(user, lora_id)
+    return {"ok": True}
+
+
 def health() -> dict:
-    h = {"node": NODE, "host": HOST, "version": VERSION, "protocol": PROTOCOL, "capabilities": sorted(CAPS),
-         "shared_gpu": SHARED, "phase": state["phase"],
-         "busy": gpu_lock.locked(), "ace_loaded": "render_audio" in CAPS and ace_loaded(), "gpu": gpu_mem(),
+    active = state.get("active_lora")
+    h = {"node": NODE, "host": HOST, "version": VERSION, "protocol": PROTOCOL, "capabilities": advertised_caps(),
+         "shared_gpu": SHARED, "phase": health_phase(),
+         "busy": gpu_lock.locked() or train_busy.is_set(),
+         "ace_loaded": "render_audio" in CAPS and ace_loaded(), "gpu": gpu_mem(),
          "foreign_mib": foreign_gpu_mib() if GPU_SWAP else 0, "contended": contended(),
          "jobs_done": state["jobs_done"], "last_rtf": state["last_rtf"], "last_error": state["last_error"],
          "art": art_ready(),
+         "active_lora": (active[0] if isinstance(active, tuple) else None),
          "idle_seconds": round(time.time() - state["last_use"]) if state["last_use"] else None}
     if SHARED and "compose" in CAPS:
         st = unit_state()
@@ -927,6 +1131,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/jobs/"):
             rec = job_info(self.path.rsplit("/", 1)[-1])
             return self._send(200, rec) if rec else self._send(404, {"error": "no such job"})
+        if self.path.startswith("/lora/jobs/"):
+            try:
+                require_train()
+            except LookupError as e:
+                return self._send(404, {"error": str(e)})
+            rec = lora_job_info(self.path.rsplit("/", 1)[-1])
+            return self._send(200, radio_lora.job_public(rec)) if rec else self._send(404, {"error": "no such job"})
         if self.path.startswith("/files/"):
             p = self._file()
             if not p:
@@ -934,9 +1145,51 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, body=p.read_bytes(), ctype={".png": "image/png", ".lrc": "text/plain; charset=utf-8"}.get(p.suffix, "audio/flac"))
         self._send(404, {"error": "not found"})
 
+    def do_PUT(self):
+        if not self._authed():
+            return
+        try:
+            require_train()
+            parts = self.path.split("?", 1)[0].strip("/").split("/")
+            # PUT /lora/upload/{upload_id}/chunk/{index}  — raw bytes, streamed to disk
+            if len(parts) == 5 and parts[0] == "lora" and parts[1] == "upload" and parts[3] == "chunk":
+                n = int(self.headers.get("Content-Length") or 0)
+                if n <= 0:
+                    raise ValueError("Content-Length required")
+                if n > radio_lora.MAX_CHUNK:
+                    raise ValueError("chunk too large")
+                try:
+                    index = int(parts[4])
+                except ValueError:
+                    raise ValueError("invalid chunk index")
+                return self._send(200, radio_lora.write_chunk(parts[2], index, self.rfile, n))
+            self._send(404, {"error": "not found"})
+        except FileNotFoundError as e:
+            self._send(404, {"error": str(e)})
+        except LookupError as e:
+            self._send(404, {"error": str(e)})
+        except ValueError as e:
+            self._send(400, {"error": str(e)})
+        except Exception as e:
+            state["last_error"] = f"{time.strftime('%H:%M:%S')} {e}"[:600]
+            log("error", e)
+            self._send(500, {"error": str(e)[:1500]})
+
     def do_DELETE(self):
         if not self._authed():
             return
+        parts = self.path.split("?", 1)[0].strip("/").split("/")
+        if len(parts) == 3 and parts[0] == "lora":
+            try:
+                return self._send(200, lora_delete(parts[1], parts[2]))
+            except LookupError as e:
+                return self._send(404, {"error": str(e)})
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+            except Exception as e:
+                state["last_error"] = f"{time.strftime('%H:%M:%S')} {e}"[:600]
+                log("error", e)
+                return self._send(500, {"error": str(e)[:1500]})
         p = self._file()
         if p:
             p.unlink(missing_ok=True)
@@ -977,7 +1230,14 @@ class Handler(BaseHTTPRequestHandler):
                 with gpu_lock:
                     unload_ace()
                 return self._send(200, {"ok": True})
+            if self.path == "/lora/upload/init":
+                return self._send(200, lora_upload_init(body))
+            parts = self.path.split("?", 1)[0].strip("/").split("/")
+            if len(parts) == 4 and parts[0] == "lora" and parts[1] == "upload" and parts[3] == "commit":
+                return self._send(200, lora_upload_commit(parts[2]))
             self._send(404, {"error": "not found"})
+        except FileNotFoundError as e:
+            self._send(404, {"error": str(e)})
         except Busy as e:
             self._send(409, {"error": str(e)})
         except LookupError as e:
@@ -1011,6 +1271,9 @@ def main():
     if SHARED and "compose" in CAPS and not ace_loaded() and unit_state() == "inactive":
         state["last_use"] = time.time()   # we may have stopped Inkling before a restart: let the idle loop give it back
     threading.Thread(target=idle_loop, daemon=True).start()
+    if radio_lora.train_ready():
+        ensure_train_worker()
+        log("train_lora ready at", radio_lora.lora_root())
     ThreadingHTTPServer.daemon_threads = True
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 

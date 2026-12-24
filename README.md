@@ -12,6 +12,7 @@ another host is an env change on the workers; no code changes.
 | `render_art` | `POST /art` | Cover art: stable-diffusion.cpp `sd-cli` (`RADIO_ART_ENGINE=sdcpp`) or diffusers fp16 with CPU offload (`diffusers`) |
 | `align_lyrics` | `POST /align` | faster-whisper word timestamps + Needleman-Wunsch alignment to the known lyrics (`radio_lrc.py`) |
 | `embed` | `POST /embed` | Sentence embeddings, L2-normalised (`RADIO_EMBED_MODEL`) |
+| `train_lora` | `POST /lora/upload/init` | House LoRA from a listener's uploaded tracks. Advertised only when `$RADIO_LORA_DIR/train_house_lora.sh` exists. |
 
 A worker loads only the models of the capabilities it provides.
 
@@ -129,15 +130,22 @@ ACE Music v1 Flash precision: `int8` is the default for 10–20 GB GPUs; `int4` 
 
 ```
 GET  /capabilities   {protocol, node, host, version, capabilities[], ready{cap: bool}, engines{cap: name}, gpu{name, used, total}}
-GET  /health         node state + the same capabilities/host/protocol; GPU memory; LLM/ACE state on a GPU-swap node
+GET  /health         node state + the same capabilities/host/protocol; GPU memory; LLM/ACE state on a GPU-swap node;
+                     also active_lora (id or null) and phase idle|composing|rendering|training
 POST /compose        (compose)       OpenAI-style chat request -> chat completion
-POST /generate       (render_audio)  {caption, lyrics, seed, async, meta, align?, art?} -> async: 202 {job}
+POST /generate       (render_audio)  {caption, lyrics, seed, async, meta, align?, art?, lora?} -> async: 202 {job}
+                     lora: {id, user, lm_scale?, dit_scale?, use_dit?} or omitted/null for the base model
 GET  /jobs, /jobs/<id>               async render jobs (finished ones kept 6 h on disk, adopted after a redeploy)
 POST /art            (render_art)    {prompt, seed} -> {file, seconds, backend, seed, prompt, size, engine}
 POST /align          (align_lyrics)  {lyrics, audio_b64, format?, title?, artist?, language?} -> {text (LRC), aligner, coverage, seconds, node}
 POST /embed          (embed)         {texts[1..256]} -> {model, dim, vectors}
 GET|DELETE /files/<name>.{flac,png,lrc}
 POST /release        unload ACE now (render_audio nodes)
+POST /lora/upload/init                         {user, name, target, style_hint, trigger?, lm_scale, dit_scale, filename, expected_size} -> {upload_id}
+PUT  /lora/upload/<upload_id>/chunk/<index>    raw archive bytes (streamed to disk; keep chunks under 100 MB)
+POST /lora/upload/<upload_id>/commit           -> {job_id, lora_id}
+GET  /lora/jobs/<job_id>                       {status: queued|running|done|error, message?, lora_id, has_lm, has_dit}
+DELETE /lora/<user>/<lora_id>                  remove that LoRA's files
 ```
 
 `/health` and `/capabilities` are open (no secrets in them); everything else requires
@@ -149,11 +157,35 @@ capabilities, for orchestrators older than the capability scheduler. The capabil
 and no `art`, and dispatches `/art` (in parallel with the render) and `/align` (after it) to whichever workers
 advertise them.
 
+### LoRA training and per-LoRA renders
+
+A signed-in listener uploads a zip/tar/tgz of songs; the GPU worker trains a house LoRA and later loads it for that
+listener's stations. The web app never sees worker paths: it names a LoRA by `(user, lora_id)`. Weights stay on the
+worker at `$RADIO_LORA_DIR/output/<user>/<lora_id>/` as `<lora_id>-lm.safetensors` and/or
+`<lora_id>-dit-acemusic.safetensors`.
+
+Cloudflare caps a single request body at 100 MB, and a CD rip is often larger, so the archive is uploaded in chunks.
+The worker streams each chunk to disk (the JSON `MAX_BODY` limit does not apply to chunk PUTs), then on commit
+enqueues one training job. Jobs run one at a time, on the same `gpu_lock` as compose and render: ACE and the LLM
+are stopped, `/health` reports `busy` and `phase: training`, and the app's scheduler waits.
+
+`/generate` takes an optional `lora` object. The worker resolves the files from `(user, id)`. If ACE is already
+running with that same LoRA tuple, the service is reused. A change unloads ACE without bouncing the LLM and
+starts `acemusic service` with `--lora` / `--lora-scale` and, when `use_dit` is true, `--dit-lora` /
+`--dit-lora-scale`. The LLM stays stopped across that ACE restart. Loading a LoRA is an ACE restart (about two
+minutes cold); unchanged LoRAs cost nothing.
+
+Training needs the host pipeline in `RADIO_LORA_DIR` (`train_house_lora.sh`, and `fix_dit_lora.py` if the trainer
+uses it). The worker extracts the archive safely (no zip-slip, absolute paths, symlinks, or nested archives), keeps
+`.wav` / `.mp3` / `.flac` / `.ogg` tracks (5–60 files, at most 1 GB uncompressed, each 10 s–10 min), and writes a
+same-stem `.json` caption from `style_hint` plus tags (title, genre, date, BPM). After success or failure it deletes
+the staging tree and `$RADIO_LORA_DIR/runs/<id>-*`, and keeps the `.safetensors` files plus a short `train.log`.
+
 ## Configuration
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `RADIO_WORKER_CAPABILITIES` | *(v1.6 set, above)* | Comma list of `compose,render_audio,render_art,align_lyrics,embed`. Unknown names are ignored. |
+| `RADIO_WORKER_CAPABILITIES` | *(v1.6 set, above)* | Comma list of `compose,render_audio,render_art,align_lyrics,embed`. `train_lora` is advertised automatically when the trainer script is present. Unknown names are ignored. |
 | `RADIO_WORKER_TOKEN` | | Bearer token (letters, numbers, dashes). Secret: env file / stack environment only. |
 | `RADIO_NODE` | `node` | Name reported to the orchestrator, which the station UI shows. Set it on the host (env file or stack env). |
 | `RADIO_WORKER_PORT` | `8765` | |
@@ -161,6 +193,7 @@ advertise them.
 | `RADIO_GPU_MODE` | `dedicated` | `shared` = LLM and ACE take turns on one GPU. |
 | `RADIO_LLM_CONTAINER`, `RADIO_LLM_URL`, `RADIO_LLM_MODEL`, `RADIO_LLM_UNIT`, `RADIO_LLM_BACKEND_PORT` | | compose: the LLM container/unit the worker starts/stops and talks to. |
 | `RADIO_ACE_PRECISION`, `RADIO_LM_SHARE_MAX`, `RADIO_FOREIGN_GPU_MIB`, `RADIO_IDLE_UNLOAD` | | render_audio: ACE settings, foreign-VRAM busy limit, idle unload. |
+| `RADIO_LORA_DIR` | `~/radio-lora` | train_lora: dataset staging, `train_house_lora.sh`, and trained weights. Host-specific; keep it in the env file. |
 | `RADIO_ART_ENGINE` | `sdcpp` | render_art engine: `sdcpp` (`RADIO_SD_CLI`, `RADIO_ART_MODEL`, `RADIO_ART_GPU_MIB`, `RADIO_ART_CPU_THREADS`) or `diffusers`. |
 | `RADIO_ART_SIZE`, `RADIO_ART_STEPS` | sdcpp 768/4, diffusers 512/1 | |
 | `RADIO_ART_OFFLOAD` | `model` | diffusers: `model` (~5.5 GB peak), `sequential` (~2-3 GB, slower), `none` (~7.5 GB). A CUDA OOM retries once sequentially. |
@@ -234,7 +267,8 @@ Third-party model weights keep their own licenses, listed in the model options t
 
 ## Layout
 
-- `radio_worker.py`: the worker (v2.1.0, capability protocol v1). Stdlib only.
+- `radio_worker.py`: the worker (v2.2.0, capability protocol v1). Stdlib only.
+- `radio_lora.py`: LoRA paths, chunked uploads, safe extract, captions (stdlib; mutagen optional).
 - `radio_lrc.py`: synced-lyrics aligner and tagger (v1.2.0)
 - `radio_ml.py`: torch-backed capabilities (diffusers SDXL-Turbo, bge-small); imported only when configured
 - `docker/Dockerfile`, `requirements-ml.txt`: the container worker image
