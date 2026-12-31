@@ -57,11 +57,27 @@ UNIT = os.environ.get("RADIO_LLM_UNIT", "inkling-llama-server.service")
 CONTAINER = os.environ.get("RADIO_LLM_CONTAINER", "").strip()
 LLM_PORT = int(os.environ.get("RADIO_LLM_BACKEND_PORT", "8090"))
 ACE_PORT = 23765
+# Music backend: "groova" (GroovaMusic resident container) or "ace" (ACE Music V1 Flash).
+# Stations with a custom ACE LoRA always render on ACE regardless of RADIO_MUSIC_ENGINE.
+MUSIC_ENGINE = (os.environ.get("RADIO_MUSIC_ENGINE", "ace").strip().lower() or "ace")
+if MUSIC_ENGINE not in ("ace", "groova"):
+    MUSIC_ENGINE = "ace"
+MUSIC_ENGINE_OVERRIDES_RAW = os.environ.get("RADIO_MUSIC_ENGINE_OVERRIDES", "").strip()
+GROOVA_IMAGE = os.environ.get("RADIO_GROOVA_IMAGE", "ghcr.io/helv-io/radio-worker-groova:latest").strip()
+GROOVA_CONTAINER = os.environ.get("RADIO_GROOVA_CONTAINER", "radio-groova").strip() or "radio-groova"
+GROOVA_PORT = int(os.environ.get("RADIO_GROOVA_PORT", "23766"))
+GROOVA_MODEL_DIR = os.environ.get("RADIO_GROOVA_MODEL_DIR", str(HOME / "groovamusic/checkpoint")).strip()
+GROOVA_PATCHES_PER_SEC = 6.25  # 25 Hz MSVAE latents / patch_size 4
+GROOVA_MIN_SECONDS = int(os.environ.get("RADIO_GROOVA_MIN_SECONDS", "90"))
+GROOVA_MAX_SECONDS = int(os.environ.get("RADIO_GROOVA_MAX_SECONDS", "240"))
+GROOVA_DEFAULT_SECONDS = int(os.environ.get("RADIO_GROOVA_DEFAULT_SECONDS", "210"))
+GROOVA_COT = os.environ.get("RADIO_GROOVA_COT", "0").strip().lower() not in ("", "0", "no", "false", "off")
+GROOVA_FALLBACK_ACE = os.environ.get("RADIO_GROOVA_FALLBACK_ACE", "1").strip().lower() not in ("", "0", "no", "false", "off")
 # Someone else (a game, a Plex transcode, Sunshine streaming a game...) using more than this much VRAM
 # means the GPU is not free: the node reports itself busy and gives the card back.
 FOREIGN_LIMIT = int(os.environ.get("RADIO_FOREIGN_GPU_MIB", "1000"))
 OURS = ("acemusic", "llama-server", "VLLM", "EngineCore", "sd-cli")
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 PROTOCOL = 1                  # capability-worker protocol version reported by /capabilities
 HOST = socket.gethostname()
 KNOWN_CAPS = ("compose", "render_audio", "render_art", "align_lyrics", "embed", "train_lora")
@@ -175,18 +191,32 @@ def gpu_mem():
         return None
 
 
+def groova_container_pids() -> set[str]:
+    """Host PIDs belonging to our resident Groova container, so foreign_gpu_mib ignores them."""
+    if not GROOVA_CONTAINER or not groova_loaded():
+        return set()
+    try:
+        r = run(["docker", "top", GROOVA_CONTAINER, "-eo", "pid"], timeout=5)
+        if r.returncode != 0:
+            return set()
+        return {ln.strip() for ln in r.stdout.splitlines()[1:] if ln.strip().isdigit()}
+    except Exception:
+        return set()
+
+
 def foreign_gpu_mib() -> int:
-    """VRAM held by processes that are neither ACE nor the LLM."""
+    """VRAM held by processes that are neither ACE, Groova, nor the LLM."""
     try:
         r = run(["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory",
                  "--format=csv,noheader,nounits"], timeout=15)
+        own_pids = groova_container_pids()
         total = 0
         for line in r.stdout.splitlines():
             parts = [p.strip() for p in line.split(",")]
             if len(parts) < 3:
                 continue
-            name, mib = ",".join(parts[1:-1]), parts[-1]
-            if any(o in name for o in OURS) or not mib.isdigit():
+            pid, name, mib = parts[0], ",".join(parts[1:-1]), parts[-1]
+            if pid in own_pids or any(o in name for o in OURS) or not mib.isdigit():
                 continue
             total += int(mib)
         return total
@@ -309,6 +339,68 @@ def ace_loaded() -> bool:
     return port_open(ACE_PORT)
 
 
+def groova_loaded() -> bool:
+    return port_open(GROOVA_PORT)
+
+
+def audio_loaded() -> bool:
+    return ace_loaded() or groova_loaded()
+
+
+def parse_engine_overrides(raw: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in (raw or "").replace(";", ",").split(","):
+        item = item.strip()
+        if "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        k, v = k.strip(), v.strip().lower()
+        if k and v in ("ace", "groova"):
+            out[k] = v
+    return out
+
+
+def choose_music_engine(body: dict) -> tuple[str, str]:
+    """Return (engine, reason): 'groova' or 'ace'.
+    LoRA stations always use ACE because GroovaMusic cannot load ACE LoRAs."""
+    if body.get("lora"):
+        return ("ace", "lora")
+    req_eng = (body.get("engine") or "").strip().lower()
+    if req_eng in ("ace", "groova"):
+        return (req_eng, "request")
+    overrides = parse_engine_overrides(MUSIC_ENGINE_OVERRIDES_RAW)
+    if overrides:
+        meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+        spec = meta.get("spec") if isinstance(meta.get("spec"), dict) else {}
+        station_id = str(spec.get("station_id") or meta.get("station_id") or "").strip()
+        user = str(meta.get("user") or "").strip()
+        if user and station_id and f"{user}:{station_id}" in overrides:
+            return (overrides[f"{user}:{station_id}"], "override:user:station")
+        if station_id and station_id in overrides:
+            return (overrides[station_id], "override:station")
+        if user and user in overrides:
+            return (overrides[user], "override:user")
+    return (MUSIC_ENGINE, "default")
+
+
+def groova_max_len(duration) -> int:
+    """Map requested duration in seconds (or default) to GroovaMusic max_len patches."""
+    lo = max(10, GROOVA_MIN_SECONDS)
+    hi = max(lo, GROOVA_MAX_SECONDS)
+    if duration is not None and int(duration) > 0:
+        secs = max(lo, min(hi, int(duration)))
+    else:
+        secs = max(lo, min(hi, GROOVA_DEFAULT_SECONDS))
+    return max(64, min(2500, int(round(secs * GROOVA_PATCHES_PER_SEC))))
+
+
+def groova_style_prompt(caption: str, lyrics: str) -> str:
+    prompt = (caption or "").strip()[:3000]
+    if not (lyrics or "").strip() and "instrumental" not in prompt.lower():
+        prompt = ("Instrumental, no vocals. " + prompt).strip()
+    return prompt
+
+
 def advertised_caps() -> list[str]:
     caps = set(CAPS)
     if radio_lora.train_ready():
@@ -334,6 +426,8 @@ def ensure_ace(lora=None):
     A LoRA change restarts ACE only: the LLM stays down (unload_ace(restart_llm=False))."""
     spec = radio_lora.parse_lora_request(lora)
     wanted = radio_lora.lora_tuple(spec)
+    if groova_loaded():
+        unload_groova(restart_llm=False)
     if ace_loaded() and state.get("ace_lora_known") and state.get("active_lora") == wanted:
         return
     if ace_loaded():
@@ -366,6 +460,92 @@ def unload_ace(restart_llm: bool = True):
         run([ACE, "service", "stop"], timeout=180)
     state["active_lora"] = None
     state["ace_lora_known"] = True
+    if SHARED and restart_llm:
+        start_inkling()
+    state["phase"] = "idle"
+
+
+def _groova_health() -> dict | None:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{GROOVA_PORT}/health", timeout=3) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def ensure_groova():
+    """Start the resident GroovaMusic container bound to 127.0.0.1, reusing it across tracks."""
+    h = _groova_health()
+    if h and h.get("ready"):
+        return
+    if ace_loaded():
+        unload_ace(restart_llm=False)
+    if contended():
+        raise Busy(f"GPU in use by something else ({foreign_gpu_mib()} MiB)")
+    model_dir = pathlib.Path(GROOVA_MODEL_DIR).expanduser()
+    if not model_dir.is_dir():
+        raise RuntimeError(f"GroovaMusic checkpoint directory not found: {model_dir}")
+    OUT.mkdir(parents=True, exist_ok=True)
+    state["phase"] = "loading"
+    if SHARED:
+        stop_inkling()
+    # Clear any leftover container with the same name
+    run(["docker", "rm", "-f", GROOVA_CONTAINER], timeout=30)
+    argv = [
+        "docker", "run", "-d", "--rm",
+        "--name", GROOVA_CONTAINER,
+        "--device", "nvidia.com/gpu=all",
+        "-p", f"127.0.0.1:{GROOVA_PORT}:{GROOVA_PORT}",
+        "-v", f"{model_dir}:/models:ro",
+        "-v", f"{OUT}:/out",
+        "-e", "GROOVA_MODEL_DIR=/models",
+        "-e", "GROOVA_OUT_DIR=/out",
+        "-e", f"GROOVA_PORT={GROOVA_PORT}",
+        "-e", "HF_HUB_OFFLINE=1",
+        GROOVA_IMAGE,
+    ]
+    log("starting GroovaMusic container", GROOVA_IMAGE)
+    t = time.time()
+    r = run(argv, timeout=120)
+    if r.returncode != 0:
+        if SHARED:
+            start_inkling()
+        raise RuntimeError("GroovaMusic container failed to start: " + (r.stderr or r.stdout)[-800:])
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
+        h = _groova_health()
+        if h and h.get("ready"):
+            log(f"GroovaMusic ready in {time.time() - t:.0f}s (dtype={h.get('dtype')}, compiled={h.get('compiled')})")
+            return
+        if h and h.get("error"):
+            break
+        chk = run(["docker", "inspect", "-f", "{{.State.Status}}", GROOVA_CONTAINER], timeout=10)
+        if chk.returncode != 0 or (chk.stdout or "").strip() not in ("running", "created"):
+            break
+        time.sleep(2)
+    logs = run(["docker", "logs", "--tail", "40", GROOVA_CONTAINER], timeout=15)
+    unload_groova(restart_llm=True)
+    raise RuntimeError("GroovaMusic service did not become ready: " + (logs.stderr or logs.stdout)[-800:])
+
+
+def unload_groova(restart_llm: bool = True):
+    if groova_loaded() or run(["docker", "inspect", GROOVA_CONTAINER], timeout=10).returncode == 0:
+        state["phase"] = "unloading"
+        log("stopping GroovaMusic container")
+        run(["docker", "stop", "-t", "15", GROOVA_CONTAINER], timeout=60)
+        run(["docker", "rm", "-f", GROOVA_CONTAINER], timeout=15)
+        wait_vram_below(4000, 30)
+    if SHARED and restart_llm:
+        start_inkling()
+    state["phase"] = "idle"
+
+
+def unload_audio(restart_llm: bool = True):
+    """Release whichever audio engine (ACE or GroovaMusic) is loaded, then optionally restart the LLM."""
+    if groova_loaded():
+        unload_groova(restart_llm=False)
+    if ace_loaded():
+        unload_ace(restart_llm=False)
     if SHARED and restart_llm:
         start_inkling()
     state["phase"] = "idle"
@@ -483,10 +663,10 @@ def render_art(prompt: str, seed: int, out: pathlib.Path, job: str | None = None
         return {"file": f"/files/{out.name}", **res}
     backend = "cpu"
     if not contended():
-        if ace_loaded() and gpu_free_mib() < ART_GPU_MIB and (ART_PREEMPT_ACE or not others_waiting(job)):
-            log("freeing ACE before the cover paint")
-            unload_ace(restart_llm=False)   # Inkling stays down for the paint; the idle loop brings it back
-        if gpu_free_mib() < ART_GPU_MIB and SHARED and not ace_loaded():
+        if audio_loaded() and gpu_free_mib() < ART_GPU_MIB and (ART_PREEMPT_ACE or not others_waiting(job)):
+            log("freeing audio engine before the cover paint")
+            unload_audio(restart_llm=False)   # Inkling stays down for the paint; the idle loop brings it back
+        if gpu_free_mib() < ART_GPU_MIB and SHARED and not audio_loaded():
             try:
                 stop_inkling()   # same hand-off as ACE; the idle loop gives the GPU back to Inkling later
             except Busy:
@@ -735,7 +915,10 @@ def engines() -> dict:
     if "compose" in CAPS:
         out["compose"] = LLM_MODEL or "llama.cpp"
     if "render_audio" in CAPS:
-        out["render_audio"] = f"ACE Music ({PRECISION})"
+        if MUSIC_ENGINE == "groova":
+            out["render_audio"] = f"GroovaMusic (fallback: ACE {PRECISION})" if GROOVA_FALLBACK_ACE else "GroovaMusic"
+        else:
+            out["render_audio"] = f"ACE Music ({PRECISION})"
     if "render_art" in CAPS:
         out["render_art"] = art_engine_label()
     if "align_lyrics" in CAPS:
@@ -761,6 +944,88 @@ def capabilities() -> dict:
             "capabilities": caps, "ready": ready, "engines": engines(), "gpu": gpu_mem()}
 
 
+def _generate_ace(body: dict, job: str, caption: str, lyrics: str, out: pathlib.Path) -> dict:
+    ensure_ace(body.get("lora"))
+    state["phase"] = "rendering"
+    cmd = [ACE, "run", caption[:3000], "--json", "--quiet", "-o", str(out)]
+    lyr_file = None
+    if lyrics:
+        lyr_file = OUT / f"{job}.txt"
+        lyr_file.write_text(lyrics[: max(0, 4000 - len(caption))])
+        cmd += ["--lyrics-file", str(lyr_file)]
+    if body.get("duration"):
+        cmd += ["--duration", str(int(body["duration"]))]
+    if body.get("seed") is not None:
+        cmd += ["--seed", str(int(body["seed"]))]
+    t = time.time()
+    log("generate [ace]", job, caption[:80])
+    try:
+        r = run(cmd, timeout=1800)
+    finally:
+        if lyr_file:
+            lyr_file.unlink(missing_ok=True)
+        state["last_use"] = time.time()
+        state["phase"] = "idle"
+    took = time.time() - t
+    if r.returncode != 0 or not out.exists():
+        # leave the card clean (and Inkling back) instead of a half-loaded ACE
+        try:
+            unload_ace()
+        except Exception:
+            pass
+        raise RuntimeError(f"acemusic exited {r.returncode}: {(r.stderr or r.stdout)[-1200:]}")
+    info = parse_json(r.stdout)
+    secs = float(info.get("seconds") or 0)
+    state["jobs_done"] += 1
+    state["last_rtf"] = round(took / secs, 3) if secs else None
+    log(f"done [ace] {job} {secs:.0f}s audio in {took:.0f}s")
+    return {"job": job, "node": NODE, "file": f"/files/{job}.flac", "gen_seconds": round(took, 1),
+            "title": info.get("title"), "seconds": secs, "plan": info.get("plan"),
+            "seed": info.get("seed"), "ace_id": info.get("id"), "engine": "ACE Music V1 Flash"}
+
+
+def _generate_groova(body: dict, job: str, caption: str, lyrics: str, out: pathlib.Path) -> dict:
+    ensure_groova()
+    state["phase"] = "rendering"
+    style_prompt = groova_style_prompt(caption, lyrics)
+    max_len = groova_max_len(body.get("duration"))
+    seed = int(body["seed"]) if body.get("seed") is not None else 42
+    payload = {
+        "style_prompt": style_prompt,
+        "lyrics": lyrics,
+        "seed": seed,
+        "max_len": max_len,
+        "cot": GROOVA_COT,
+        "out_name": job,
+    }
+    t = time.time()
+    log("generate [groova]", job, f"max_len={max_len}", style_prompt[:80])
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{GROOVA_PORT}/generate",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=1800) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[-800:]
+        raise RuntimeError(f"groova HTTP {exc.code}: {err_body}") from exc
+    finally:
+        state["last_use"] = time.time()
+        state["phase"] = "idle"
+    took = time.time() - t
+    if not out.exists():
+        raise RuntimeError(f"groova returned ok but output file missing: {out}")
+    secs = float(info.get("seconds") or 0)
+    state["jobs_done"] += 1
+    state["last_rtf"] = round(took / secs, 3) if secs else None
+    log(f"done [groova] {job} {secs:.0f}s audio in {took:.0f}s")
+    return {"job": job, "node": NODE, "file": f"/files/{job}.flac", "gen_seconds": round(took, 1),
+            "title": None, "seconds": secs, "plan": None,
+            "seed": info.get("seed", seed), "ace_id": None, "engine": "GroovaMusic"}
+
+
 def _generate(body: dict, job: str | None = None) -> dict:
     check_body(body)
     caption = (body.get("caption") or "").strip()
@@ -769,45 +1034,27 @@ def _generate(body: dict, job: str | None = None) -> dict:
     out = OUT / f"{job}.flac"
     if not job_is_async(job) and contended() and not gpu_lock.locked():
         raise Busy(f"GPU in use by something else ({foreign_gpu_mib()} MiB)")
+    engine, reason = choose_music_engine(body)
     with gpu_lock:
         state["last_use"] = time.time()
-        ensure_ace(body.get("lora"))
-        state["phase"] = "rendering"
-        cmd = [ACE, "run", caption[:3000], "--json", "--quiet", "-o", str(out)]
-        lyr_file = None
-        if lyrics:
-            lyr_file = OUT / f"{job}.txt"
-            lyr_file.write_text(lyrics[: max(0, 4000 - len(caption))])
-            cmd += ["--lyrics-file", str(lyr_file)]
-        if body.get("duration"):
-            cmd += ["--duration", str(int(body["duration"]))]
-        if body.get("seed") is not None:
-            cmd += ["--seed", str(int(body["seed"]))]
-        t = time.time()
-        log("generate", job, caption[:80])
-        try:
-            r = run(cmd, timeout=1800)
-        finally:
-            if lyr_file:
-                lyr_file.unlink(missing_ok=True)
-            state["last_use"] = time.time()
-            state["phase"] = "idle"
-        took = time.time() - t
-        if r.returncode != 0 or not out.exists():
-            # leave the card clean (and Inkling back) instead of a half-loaded ACE
+        if engine == "groova":
             try:
-                unload_ace()
-            except Exception:
-                pass
-            raise RuntimeError(f"acemusic exited {r.returncode}: {(r.stderr or r.stdout)[-1200:]}")
-        info = parse_json(r.stdout)
-        secs = float(info.get("seconds") or 0)
-        state["jobs_done"] += 1
-        state["last_rtf"] = round(took / secs, 3) if secs else None
-        log(f"done {job} {secs:.0f}s audio in {took:.0f}s")
-        res = {"job": job, "node": NODE, "file": f"/files/{job}.flac", "gen_seconds": round(took, 1),
-               "title": info.get("title"), "seconds": secs, "plan": info.get("plan"),
-               "seed": info.get("seed"), "ace_id": info.get("id")}
+                res = _generate_groova(body, job, caption, lyrics, out)
+            except Busy:
+                raise
+            except Exception as exc:
+                log(f"groova failed ({reason}): {exc}")
+                try:
+                    unload_groova(restart_llm=not GROOVA_FALLBACK_ACE)
+                except Exception:
+                    pass
+                if not GROOVA_FALLBACK_ACE:
+                    raise
+                log("falling back to ACE Music for", job)
+                out.unlink(missing_ok=True)
+                res = _generate_ace(body, job, caption, lyrics, out)
+        else:
+            res = _generate_ace(body, job, caption, lyrics, out)
         a = body.get("art") or {}
         # Legacy bundling (orchestrators before the capability scheduler): paint in the same job when asked.
         if a.get("prompt") and ART_ENGINE != "diffusers" and art_ready():   # best effort: the song never waits on, or fails for, its cover
@@ -860,8 +1107,8 @@ def compose(body: dict) -> dict:
 def _compose(body: dict) -> dict:
     with gpu_lock:
         state["last_use"] = time.time()
-        if ace_loaded():
-            unload_ace()
+        if audio_loaded():
+            unload_audio()
         start_inkling()
         state["phase"] = "composing"
         try:
@@ -993,8 +1240,8 @@ def _run_lora_job(job_id: str):
             state["last_use"] = time.time()
             state["phase"] = "training"
             try:
-                if ace_loaded():
-                    unload_ace(restart_llm=False)
+                if audio_loaded():
+                    unload_audio(restart_llm=False)
                 if SHARED:
                     stop_inkling()
                 state["phase"] = "training"
@@ -1048,7 +1295,10 @@ def health() -> dict:
     h = {"node": NODE, "host": HOST, "version": VERSION, "protocol": PROTOCOL, "capabilities": advertised_caps(),
          "shared_gpu": SHARED, "phase": health_phase(),
          "busy": gpu_lock.locked() or train_busy.is_set(),
-         "ace_loaded": "render_audio" in CAPS and ace_loaded(), "gpu": gpu_mem(),
+         "ace_loaded": "render_audio" in CAPS and ace_loaded(),
+         "groova_loaded": "render_audio" in CAPS and groova_loaded(),
+         "music_engine": MUSIC_ENGINE if "render_audio" in CAPS else None,
+         "gpu": gpu_mem(),
          "foreign_mib": foreign_gpu_mib() if GPU_SWAP else 0, "contended": contended(),
          "jobs_done": state["jobs_done"], "last_rtf": state["last_rtf"], "last_error": state["last_error"],
          "art": art_ready(),
@@ -1074,17 +1324,17 @@ def idle_loop():
                 sys.modules["radio_ml"].idle_tick()
             if not GPU_SWAP or gpu_lock.locked():
                 continue
-            if ace_loaded() and contended():
+            if audio_loaded() and contended():
                 with gpu_lock:
                     log("someone else needs the GPU: releasing")
-                    unload_ace()
+                    unload_audio()
                 continue
             if not state["last_use"]:
                 continue
-            if time.time() - state["last_use"] > IDLE_UNLOAD and (ace_loaded() or (SHARED and unit_state() == "inactive")):
+            if time.time() - state["last_use"] > IDLE_UNLOAD and (audio_loaded() or (SHARED and unit_state() == "inactive")):
                 with gpu_lock:
                     log("idle: releasing GPU")
-                    unload_ace()
+                    unload_audio()
         except Exception as e:  # never let the janitor die
             log("idle loop error", e)
 

@@ -281,3 +281,13 @@ Third-party model weights keep their own licenses, listed in the model options t
 - `requirements-aligner.txt`: Python deps of the native aligner venv
 - `LICENSE`: GNU Affero General Public License v3.0
 - `tests/`: protocol tests and lyrics-aligner unit tests (stdlib, models faked)
+
+## GroovaMusic backend
+
+`render_audio` supports [GroovaMusic](https://github.com/inclusionAI/GroovaMusic) alongside ACE Music V1 Flash.
+
+- Set `RADIO_MUSIC_ENGINE=groova` to default to GroovaMusic.
+- Stations with a custom ACE LoRA always render on ACE automatically (GroovaMusic does not support ACE LoRAs).
+- Per-station or per-user overrides can be configured with `RADIO_MUSIC_ENGINE_OVERRIDES=station_id=ace,user:station_id=groova`, or per-request via `{"engine": "ace" | "groova"}`.
+- If GroovaMusic fails or hits OOM, `RADIO_GROOVA_FALLBACK_ACE=1` (default) unloads Groova and retries the track on ACE automatically.
+- GroovaMusic runs as a resident Docker container (`ghcr.io/helv-io/radio-worker-groova:latest`, built from `docker/Dockerfile.groova` on every release) bound to `127.0.0.1:23766` with the model weights mounted read-only from `RADIO_GROOVA_MODEL_DIR`. On shared-GPU hosts, `radio-worker` hands the GPU between the LLM container, GroovaMusic, and ACE automatically and stops the Groova container when idle or before starting the LLM.
